@@ -7265,13 +7265,17 @@ Berikan panduan langkah demi langkah yang singkat, jelas, dan langsung merujuk k
       inAppAiHistory.push({ role: "user", parts: [{ text }] });
       if (typing) typing.classList.remove("hidden");
 
-      // Coba beberapa model Gemini secara berurutan agar kompatibel dengan berbagai jenis API Key AIzaSy...
-      const models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"];
+      // Deteksi otomatis endpoint Google AI berdasarkan format API Key (AQ. vs AIza)
+      const isExpressKey = apiKey.startsWith("AQ.");
+      const models = ["gemini-2.5-flash", "gemini-2.0-flash"];
       let reply = "";
       let lastErrorDetail = "";
 
       for (const modelName of models) {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const url = isExpressKey
+          ? `https://aiplatform.googleapis.com/v1/publishers/google/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`
+          : `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
         try {
           const res = await fetch(url, {
             method: "POST",
@@ -7284,7 +7288,6 @@ Berikan panduan langkah demi langkah yang singkat, jelas, dan langsung merujuk k
           const data = await res.json();
           if (!res.ok) {
             lastErrorDetail = data?.error?.message || `HTTP ${res.status}`;
-            // Jika key tidak valid, langsung hentikan loop tanpa mencoba model lain
             if (res.status === 400 && /API key not valid/i.test(lastErrorDetail)) break;
             continue;
           }
@@ -7299,12 +7302,8 @@ Berikan panduan langkah demi langkah yang singkat, jelas, dan langsung merujuk k
       }
 
       if (!reply) {
-        // Hapus riwayat pesan terakhir yang gagal agar tidak merusak urutan chat berikutnya
         inAppAiHistory.pop();
-        const hint = apiKey.startsWith("AIza")
-          ? `Detail: ${lastErrorDetail}`
-          : `Format key Anda diawali "${apiKey.slice(0, 6)}...". Pastikan menggunakan API Key dari **Google AI Studio** yang berawalan **AIzaSy...** (bukan token AQ...).`;
-        reply = `Gagal terhubung ke Gemini AI.\n${hint}\n\nKlik tombol **🔑 Key** di atas untuk memperbarui API Key, atau hubungi WhatsApp Support ARTUR POS di **0877-2697-8535** (https://wa.me/6287726978535).`;
+        reply = `Gagal terhubung ke Gemini AI.\nDetail: ${lastErrorDetail || "Periksa koneksi internet atau masa aktif API Key"}\n\nKlik tombol **🔑 Key** di atas untuk memeriksa API Key, atau hubungi WhatsApp Support ARTUR POS di **0877-2697-8535** (https://wa.me/6287726978535).`;
       }
 
       if (typing) typing.classList.add("hidden");
