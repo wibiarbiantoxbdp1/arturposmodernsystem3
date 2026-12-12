@@ -7167,11 +7167,12 @@ Berikan panduan langkah demi langkah yang singkat, jelas, dan langsung merujuk k
       inAppAiHistory.push({ role: "user", parts: [{ text }] });
       if (typing) typing.classList.remove("hidden");
 
-      const apiKey = "AQ.Ab8RN6KIyN6CVs-dhsUpst61rQcbASCDamFnxmSbE5ophuPSjg";
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+      
+      // Memanggil server aman Netlify Function (API Key tidak ada di kode HTML)
+      const url = "/.netlify/functions/inapp-ai";
       let reply = "Maaf, koneksi AI sedang sibuk. Hubungi WhatsApp Support ARTUR POS di **0877-2697-8535** (https://wa.me/6287726978535).";
 
-      for (let i = 0, delay = 1000; i < 5; i++) {
+      for (let i = 0, delay = 1000; i < 3; i++) {
         try {
           const res = await fetch(url, {
             method: "POST",
@@ -7184,9 +7185,12 @@ Berikan panduan langkah demi langkah yang singkat, jelas, dan langsung merujuk k
           if (!res.ok) throw new Error("HTTP " + res.status);
           const data = await res.json();
           const out = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (out) { reply = out; break; }
+          if (out) {
+            reply = out;
+            break;
+          }
         } catch (e) {
-          if (i < 4) await new Promise(r => setTimeout(r, delay));
+          if (i < 2) await new Promise(r => setTimeout(r, delay));
           delay *= 2;
         }
       }
