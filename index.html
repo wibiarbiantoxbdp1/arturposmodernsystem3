@@ -7265,10 +7265,13 @@ Berikan panduan langkah demi langkah yang singkat, jelas, dan langsung merujuk k
       inAppAiHistory.push({ role: "user", parts: [{ text }] });
       if (typing) typing.classList.remove("hidden");
 
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
-      let reply = "Maaf, koneksi AI sedang sibuk atau API Key tidak valid. Klik tombol **🔑 Key** di atas untuk memeriksa API Key, atau hubungi WhatsApp Support ARTUR POS di **0877-2697-8535** (https://wa.me/6287726978535).";
+      // Coba beberapa model Gemini secara berurutan agar kompatibel dengan berbagai jenis API Key AIzaSy...
+      const models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"];
+      let reply = "";
+      let lastErrorDetail = "";
 
-      for (let i = 0, delay = 1000; i < 3; i++) {
+      for (const modelName of models) {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`;
         try {
           const res = await fetch(url, {
             method: "POST",
@@ -7278,17 +7281,30 @@ Berikan panduan langkah demi langkah yang singkat, jelas, dan langsung merujuk k
               systemInstruction: { parts: [{ text: getInAppSystemPrompt() }] }
             })
           });
-          if (!res.ok) throw new Error("HTTP " + res.status);
           const data = await res.json();
+          if (!res.ok) {
+            lastErrorDetail = data?.error?.message || `HTTP ${res.status}`;
+            // Jika key tidak valid, langsung hentikan loop tanpa mencoba model lain
+            if (res.status === 400 && /API key not valid/i.test(lastErrorDetail)) break;
+            continue;
+          }
           const out = data?.candidates?.[0]?.content?.parts?.[0]?.text;
           if (out) {
             reply = out;
             break;
           }
         } catch (e) {
-          if (i < 2) await new Promise((r) => setTimeout(r, delay));
-          delay *= 2;
+          lastErrorDetail = e?.message || "Gagal terhubung ke server Google";
         }
+      }
+
+      if (!reply) {
+        // Hapus riwayat pesan terakhir yang gagal agar tidak merusak urutan chat berikutnya
+        inAppAiHistory.pop();
+        const hint = apiKey.startsWith("AIza")
+          ? `Detail: ${lastErrorDetail}`
+          : `Format key Anda diawali "${apiKey.slice(0, 6)}...". Pastikan menggunakan API Key dari **Google AI Studio** yang berawalan **AIzaSy...** (bukan token AQ...).`;
+        reply = `Gagal terhubung ke Gemini AI.\n${hint}\n\nKlik tombol **🔑 Key** di atas untuk memperbarui API Key, atau hubungi WhatsApp Support ARTUR POS di **0877-2697-8535** (https://wa.me/6287726978535).`;
       }
 
       if (typing) typing.classList.add("hidden");
@@ -7296,7 +7312,9 @@ Berikan panduan langkah demi langkah yang singkat, jelas, dan langsung merujuk k
         box.innerHTML += `<div class="flex items-start gap-2"><div class="w-7 h-7 rounded-xl bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-[10px] font-black text-cyan-300 shrink-0">AI</div><div class="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl rounded-tl-sm px-3.5 py-2.5 leading-relaxed max-w-[85%]">${formatInAppAiHtml(reply)}</div></div>`;
         box.scrollTop = box.scrollHeight;
       }
-      inAppAiHistory.push({ role: "model", parts: [{ text: reply }] });
+      if (reply && !reply.startsWith("Gagal terhubung")) {
+        inAppAiHistory.push({ role: "model", parts: [{ text: reply }] });
+      }
       inAppAiBusy = false;
     }
 
