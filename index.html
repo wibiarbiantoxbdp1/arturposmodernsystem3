@@ -7000,7 +7000,7 @@ let lastSent = "";
       return true;
     }
 
-  // =========================================================================
+// =========================================================================
     // WINDOW ONLOAD INITIALIZATION
     // =========================================================================
     window.addEventListener("storage", (e) => {
@@ -7317,24 +7317,40 @@ let lastSent = "";
               content: m.parts?.[0]?.text || ""
             }))
           ];
-          const res = await fetch("https://models.inference.ai.azure.com/chat/completions", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "Authorization": `Bearer ${apiKey}`
-            },
-            body: JSON.stringify({
-              model: "gpt-4o-mini",
-              messages: ghMessages,
-              temperature: 0.4,
-              max_tokens: 700
-            })
-          });
-          const data = await res.json();
-          if (res.ok && data?.choices?.[0]?.message?.content) {
-            reply = data.choices[0].message.content;
-          } else {
-            apiErrorNote = `\n\n⚠️ *(Info Token GitHub: ${data?.error?.message || "Pastikan Account Permissions -> Models diset ke Read-only"})*`;
+          const ghEndpoints = [
+            { url: "https://models.github.ai/inference/chat/completions", model: "openai/gpt-4o-mini" },
+            { url: "https://models.inference.ai.azure.com/chat/completions", model: "gpt-4o-mini" }
+          ];
+          let lastGhErr = "";
+          for (const ep of ghEndpoints) {
+            try {
+              const res = await fetch(ep.url, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  "Authorization": `Bearer ${apiKey}`
+                },
+                body: JSON.stringify({
+                  model: ep.model,
+                  messages: ghMessages,
+                  temperature: 0.4,
+                  max_tokens: 700
+                })
+              });
+              const data = await res.json();
+              if (res.ok && data?.choices?.[0]?.message?.content) {
+                reply = data.choices[0].message.content;
+                lastGhErr = "";
+                break;
+              } else {
+                lastGhErr = data?.error?.message || `HTTP ${res.status}`;
+              }
+            } catch (epErr) {
+              lastGhErr = epErr?.message || "CORS / Network blocked";
+            }
+          }
+          if (!reply && lastGhErr) {
+            apiErrorNote = `\n\n⚠️ *(Info GitHub Models: ${lastGhErr})*`;
           }
         } else if (apiKey.startsWith("sk-or-")) {
           const orMessages = [
