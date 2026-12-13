@@ -7160,6 +7160,10 @@ let lastSent = "";
       {
         keywords: ["printer", "thermal", "struk", "print", "bluetooth", "58", "80", "ip", "lisensi"],
         answer: "**Panduan Printer Thermal & Lisensi:**\n1. Buka menu **Pengaturan, Print & Lisensi** → pilih kertas **58mm** atau **80mm** dan mode koneksi (**Browser**, **Bluetooth**, **IP TCP 9100**, atau **Serial COM**).\n2. Masukkan kode lisensi di kolom **Lisensi** lalu klik **Aktivasi**."
+      },
+      {
+        keywords: ["user", "id", "akun", "kasir", "karyawan", "staff", "tambah", "login", "pin", "password"],
+        answer: "**Panduan Membuat User ID / Akun Kasir & Staff:**\n1. Login menggunakan akun **Owner / Admin**.\n2. Buka menu **Pengaturan, Print & Lisensi** (atau **Manajemen User & Cabang**).\n3. Klik tombol **+ Tambah User / Karyawan**.\n4. Isi **Nama Lengkap**, **Username / User ID**, **PIN / Password**, dan pilih **Role / Jabatan** (*Kasir*, *Admin*, atau *Kitchen*).\n5. Klik **Simpan User** — akun baru langsung bisa dipakai untuk login dan buka shift kasir."
       }
     ];
 
@@ -7310,48 +7314,8 @@ let lastSent = "";
       let apiErrorNote = "";
       try {
         if (apiKey.startsWith("ghp_") || apiKey.startsWith("github_pat_")) {
-          const ghMessages = [
-            { role: "system", content: window.getInAppSystemPrompt() },
-            ...inAppAiHistory.map((m) => ({
-              role: m.role === "model" ? "assistant" : "user",
-              content: m.parts?.[0]?.text || ""
-            }))
-          ];
-          const ghEndpoints = [
-            { url: "https://models.github.ai/inference/chat/completions", model: "openai/gpt-4o-mini" },
-            { url: "https://models.inference.ai.azure.com/chat/completions", model: "gpt-4o-mini" }
-          ];
-          let lastGhErr = "";
-          for (const ep of ghEndpoints) {
-            try {
-              const res = await fetch(ep.url, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  "Authorization": `Bearer ${apiKey}`
-                },
-                body: JSON.stringify({
-                  model: ep.model,
-                  messages: ghMessages,
-                  temperature: 0.4,
-                  max_tokens: 700
-                })
-              });
-              const data = await res.json();
-              if (res.ok && data?.choices?.[0]?.message?.content) {
-                reply = data.choices[0].message.content;
-                lastGhErr = "";
-                break;
-              } else {
-                lastGhErr = data?.error?.message || `HTTP ${res.status}`;
-              }
-            } catch (epErr) {
-              lastGhErr = epErr?.message || "CORS / Network blocked";
-            }
-          }
-          if (!reply && lastGhErr) {
-            apiErrorNote = `\n\n⚠️ *(Info GitHub Models: ${lastGhErr})*`;
-          }
+          // GitHub Models memblokir CORS jika dipanggil langsung dari browser tanpa backend
+          apiErrorNote = `\n\nℹ️ *(Token GitHub diblokir CORS oleh browser. Gunakan key gratis dari **openrouter.ai** [sk-or-...] atau klik **Reset ke Offline** di tombol 🔑 Key untuk panduan instan tanpa peringatan)*`;
         } else if (apiKey.startsWith("sk-or-")) {
           const orMessages = [
             { role: "system", content: window.getInAppSystemPrompt() },
@@ -7364,10 +7328,12 @@ let lastSent = "";
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              "Authorization": `Bearer ${apiKey}`
+              "Authorization": `Bearer ${apiKey}`,
+              "HTTP-Referer": window.location.origin || "https://arturpos.app",
+              "X-Title": "ARTUR POS"
             },
             body: JSON.stringify({
-              model: "meta-llama/llama-3.3-70b-instruct:free",
+              model: "openrouter/free",
               messages: orMessages
             })
           });
