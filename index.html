@@ -7000,7 +7000,7 @@ let lastSent = "";
       return true;
     }
 
-    // =========================================================================
+   // =========================================================================
     // WINDOW ONLOAD INITIALIZATION
     // =========================================================================
     window.addEventListener("storage", (e) => {
@@ -7039,10 +7039,11 @@ let lastSent = "";
     };
   </script>
 
- <!-- ========================================================================= -->
-  <!-- WIDGET PANDUAN KASIR & OWNER AI (MENDUKUNG GITHUB TOKEN & OFFLINE MODE)   -->
+  <!-- ========================================================================= -->
+  <!-- WIDGET PANDUAN KASIR & OWNER AI (BERSIH TANPA DUPLIKAT & AMAN DI GITHUB)  -->
   <!-- ========================================================================= -->
   <div id="inapp-artur-ai-widget" class="fixed bottom-4 right-4 z-[90] flex flex-col items-end print:hidden">
+    <!-- Jendela Chat Panduan Kasir & Owner -->
     <div id="inapp-ai-window" class="hidden mb-3 w-[calc(100vw-2rem)] sm:w-[385px] h-[490px] max-h-[75vh] bg-slate-900 border border-cyan-500/40 rounded-3xl shadow-2xl flex flex-col overflow-hidden">
       <!-- Header -->
       <div class="px-4 py-3 bg-gradient-to-r from-[#0B132B] to-[#003459] border-b border-cyan-500/30 flex items-center justify-between shrink-0">
@@ -7052,7 +7053,7 @@ let lastSent = "";
           </div>
           <div>
             <h3 class="font-extrabold text-white text-xs leading-tight">Panduan Kasir &amp; Owner AI</h3>
-            <p class="text-[10px] text-cyan-300 font-mono">ARTUR POS In-App Copilot</p>
+            <p id="inapp-ai-mode-badge" class="text-[10px] text-cyan-300 font-mono">ARTUR POS In-App Copilot</p>
           </div>
         </div>
         <div class="flex items-center gap-1">
@@ -7127,7 +7128,10 @@ let lastSent = "";
     </div>
   </div>
 
+  <script src="pos-fnb-addons.js"></script>
+
   <script>
+    // Ditaruh SETELAH pos-fnb-addons.js agar tidak tertimpa oleh fungsi lama
     let inAppAiHistory = [];
     let inAppAiBusy = false;
     let inAppAiOpen = false;
@@ -7159,7 +7163,7 @@ let lastSent = "";
       }
     ];
 
-    function getSmartOfflineReply(query) {
+    window.getSmartOfflineReply = function (query) {
       const q = String(query || "").toLowerCase();
       let bestMatch = null;
       let bestScore = 0;
@@ -7175,30 +7179,45 @@ let lastSent = "";
       }
       if (bestMatch && bestScore > 0) return bestMatch.answer;
       return "Saya siap membantu operasional **ARTUR POS**! Tanyakan seputar **Shift Kasir**, **Petty Cash**, **Settlement QRIS/EDC**, **Resep BOM**, **Scan HP**, atau **Printer Thermal**.\n\nButuh bantuan langsung? Hubungi WhatsApp Support **0877-2697-8535** (https://wa.me/6287726978535).";
-    }
+    };
 
-    function getGeminiApiKey() {
+    window.getGeminiApiKey = function () {
       return (
-        (typeof appState !== "undefined" && appState?.config?.geminiApiKey) ||
         localStorage.getItem("ARTUR_GEMINI_API_KEY") ||
+        (typeof appState !== "undefined" && appState?.config?.geminiApiKey) ||
         ""
       ).trim();
+    };
+
+    function updateAiModeBadge() {
+      const badge = document.getElementById("inapp-ai-mode-badge");
+      if (!badge) return;
+      const k = window.getGeminiApiKey();
+      if (k.startsWith("ghp_") || k.startsWith("github_pat_")) {
+        badge.textContent = "Terhubung: GitHub AI (Gratis)";
+      } else if (k.startsWith("sk-or-")) {
+        badge.textContent = "Terhubung: OpenRouter AI";
+      } else if (k) {
+        badge.textContent = "Terhubung: Custom AI Key";
+      } else {
+        badge.textContent = "Mode: Panduan Lokal (Offline)";
+      }
     }
 
-    function setGeminiApiKeyManual() {
+    window.setGeminiApiKeyManual = function () {
       const modal = document.getElementById("gemini-key-modal");
       const inp = document.getElementById("gemini-key-modal-input");
       if (!modal || !inp) return;
-      inp.value = getGeminiApiKey();
+      inp.value = window.getGeminiApiKey();
       modal.classList.remove("hidden");
       inp.focus();
-    }
+    };
 
-    function closeGeminiKeyModal() {
+    window.closeGeminiKeyModal = function () {
       document.getElementById("gemini-key-modal")?.classList.add("hidden");
-    }
+    };
 
-    function saveGeminiApiKeyFromModal() {
+    window.saveGeminiApiKeyFromModal = function () {
       const inp = document.getElementById("gemini-key-modal-input");
       const cleanKey = String(inp?.value || "").trim();
       localStorage.setItem("ARTUR_GEMINI_API_KEY", cleanKey);
@@ -7206,10 +7225,11 @@ let lastSent = "";
         appState.config.geminiApiKey = cleanKey;
         if (typeof saveState === "function") saveState();
       }
-      closeGeminiKeyModal();
-    }
+      updateAiModeBadge();
+      window.closeGeminiKeyModal();
+    };
 
-    function clearGeminiApiKey() {
+    window.clearGeminiApiKey = function () {
       localStorage.removeItem("ARTUR_GEMINI_API_KEY");
       if (typeof appState !== "undefined" && appState?.config) {
         appState.config.geminiApiKey = "";
@@ -7217,44 +7237,46 @@ let lastSent = "";
       }
       const inp = document.getElementById("gemini-key-modal-input");
       if (inp) inp.value = "";
-      closeGeminiKeyModal();
-    }
+      updateAiModeBadge();
+      window.closeGeminiKeyModal();
+    };
 
-    function getInAppSystemPrompt() {
+    window.getInAppSystemPrompt = function () {
       const storeName = (typeof appState !== "undefined" && appState?.config?.storeName) ? appState.config.storeName : "Outlet ARTUR POS";
       const bizMode = (typeof appState !== "undefined" && appState?.config?.businessMode) ? appState.config.businessMode : "FNB";
       const userRole = (typeof currentUser !== "undefined" && currentUser?.role) ? currentUser.role : "Kasir / Owner";
       return `Kamu adalah Asisten Panduan Operasional di aplikasi kasir ARTUR POS (Toko: "${storeName}", Mode: "${bizMode}", User: "${userRole}"). Jawab singkat, ramah, bahasa Indonesia, dan merujuk ke tombol asli ARTUR POS (Shift Kasir, Kas In/Out, Settlement QRIS/EDC, Bahan Baku & Resep BOM, Scan HP, Pengaturan Print & Lisensi). Support WA: 0877-2697-8535.`;
-    }
+    };
 
-    function toggleInAppAiWidget(force) {
+    window.toggleInAppAiWidget = function (force) {
       const win = document.getElementById("inapp-ai-window");
       if (!win) return;
       inAppAiOpen = typeof force === "boolean" ? force : !inAppAiOpen;
       win.classList.toggle("hidden", !inAppAiOpen);
+      updateAiModeBadge();
       if (inAppAiOpen) document.getElementById("inapp-ai-input")?.focus();
-    }
+    };
 
-    function askInAppAi(q) {
-      if (!inAppAiOpen) toggleInAppAiWidget(true);
-      sendInAppAiMessage(q);
-    }
+    window.askInAppAi = function (q) {
+      if (!inAppAiOpen) window.toggleInAppAiWidget(true);
+      window.sendInAppAiMessage(q);
+    };
 
-    function submitInAppAiForm(e) {
+    window.submitInAppAiForm = function (e) {
       e.preventDefault();
       const inp = document.getElementById("inapp-ai-input");
-      if (inp) sendInAppAiMessage(inp.value);
-    }
+      if (inp) window.sendInAppAiMessage(inp.value);
+    };
 
-    function formatInAppAiHtml(text) {
+    window.formatInAppAiHtml = function (text) {
       return String(text || "")
         .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
         .replace(/\*\*(.*?)\*\*/g, '<strong class="font-bold text-white">$1</strong>')
         .replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer" class="text-cyan-400 underline">$1</a>')
         .replace(/\n/g, "<br>");
-    }
+    };
 
-    async function sendInAppAiMessage(raw) {
+    window.sendInAppAiMessage = async function (raw) {
       const text = String(raw || "").trim();
       if (!text || inAppAiBusy) return;
       const inp = document.getElementById("inapp-ai-input");
@@ -7264,15 +7286,17 @@ let lastSent = "";
       inAppAiBusy = true;
       if (inp) inp.value = "";
       if (box) {
-        box.innerHTML += `<div class="flex justify-end"><div class="bg-cyan-500 text-slate-950 font-semibold rounded-2xl rounded-tr-sm px-3.5 py-2 max-w-[85%]">${formatInAppAiHtml(text)}</div></div>`;
+        box.innerHTML += `<div class="flex justify-end"><div class="bg-cyan-500 text-slate-950 font-semibold rounded-2xl rounded-tr-sm px-3.5 py-2 max-w-[85%]">${window.formatInAppAiHtml(text)}</div></div>`;
         box.scrollTop = box.scrollHeight;
       }
 
-      const apiKey = getGeminiApiKey();
+      const apiKey = window.getGeminiApiKey();
+      updateAiModeBadge();
+
       if (!apiKey) {
-        const offlineReply = getSmartOfflineReply(text);
+        const offlineReply = window.getSmartOfflineReply(text);
         if (box) {
-          box.innerHTML += `<div class="flex items-start gap-2"><div class="w-7 h-7 rounded-xl bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-[10px] font-black text-cyan-300 shrink-0">AI</div><div class="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl rounded-tl-sm px-3.5 py-2.5 leading-relaxed max-w-[85%]">${formatInAppAiHtml(offlineReply)}</div></div>`;
+          box.innerHTML += `<div class="flex items-start gap-2"><div class="w-7 h-7 rounded-xl bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-[10px] font-black text-cyan-300 shrink-0">AI</div><div class="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl rounded-tl-sm px-3.5 py-2.5 leading-relaxed max-w-[85%]">${window.formatInAppAiHtml(offlineReply)}</div></div>`;
           box.scrollTop = box.scrollHeight;
         }
         inAppAiBusy = false;
@@ -7286,7 +7310,7 @@ let lastSent = "";
       try {
         if (apiKey.startsWith("ghp_") || apiKey.startsWith("github_pat_")) {
           const ghMessages = [
-            { role: "system", content: getInAppSystemPrompt() },
+            { role: "system", content: window.getInAppSystemPrompt() },
             ...inAppAiHistory.map((m) => ({
               role: m.role === "model" ? "assistant" : "user",
               content: m.parts?.[0]?.text || ""
@@ -7311,7 +7335,7 @@ let lastSent = "";
           }
         } else if (apiKey.startsWith("sk-or-")) {
           const orMessages = [
-            { role: "system", content: getInAppSystemPrompt() },
+            { role: "system", content: window.getInAppSystemPrompt() },
             ...inAppAiHistory.map((m) => ({
               role: m.role === "model" ? "assistant" : "user",
               content: m.parts?.[0]?.text || ""
@@ -7337,28 +7361,26 @@ let lastSent = "";
 
       if (!reply) {
         inAppAiHistory.pop();
-        reply = getSmartOfflineReply(text);
+        reply = window.getSmartOfflineReply(text);
       } else {
         inAppAiHistory.push({ role: "model", parts: [{ text: reply }] });
       }
 
       if (typing) typing.classList.add("hidden");
       if (box) {
-        box.innerHTML += `<div class="flex items-start gap-2"><div class="w-7 h-7 rounded-xl bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-[10px] font-black text-cyan-300 shrink-0">AI</div><div class="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl rounded-tl-sm px-3.5 py-2.5 leading-relaxed max-w-[85%]">${formatInAppAiHtml(reply)}</div></div>`;
+        box.innerHTML += `<div class="flex items-start gap-2"><div class="w-7 h-7 rounded-xl bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-[10px] font-black text-cyan-300 shrink-0">AI</div><div class="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl rounded-tl-sm px-3.5 py-2.5 leading-relaxed max-w-[85%]">${window.formatInAppAiHtml(reply)}</div></div>`;
         box.scrollTop = box.scrollHeight;
       }
       inAppAiBusy = false;
-    }
+    };
 
-    function resetInAppAiChat() {
+    window.resetInAppAiChat = function () {
       inAppAiHistory = [];
       const box = document.getElementById("inapp-ai-messages");
       if (box) {
         box.innerHTML = `<div class="flex items-start gap-2"><div class="w-7 h-7 rounded-xl bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-[10px] font-black text-cyan-300 shrink-0">AI</div><div class="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl rounded-tl-sm px-3.5 py-2.5 leading-relaxed max-w-[85%]">Percakapan baru dimulai! Silakan tanya panduan kasir atau akuntansi.</div></div>`;
       }
-    }
+    };
   </script>
-
-  <script src="pos-fnb-addons.js"></script>
 </body>
 </html>
