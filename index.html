@@ -7000,7 +7000,7 @@ let lastSent = "";
       return true;
     }
 
-   // =========================================================================
+  // =========================================================================
     // WINDOW ONLOAD INITIALIZATION
     // =========================================================================
     window.addEventListener("storage", (e) => {
@@ -7307,6 +7307,7 @@ let lastSent = "";
       if (typing) typing.classList.remove("hidden");
 
       let reply = "";
+      let apiErrorNote = "";
       try {
         if (apiKey.startsWith("ghp_") || apiKey.startsWith("github_pat_")) {
           const ghMessages = [
@@ -7332,6 +7333,8 @@ let lastSent = "";
           const data = await res.json();
           if (res.ok && data?.choices?.[0]?.message?.content) {
             reply = data.choices[0].message.content;
+          } else {
+            apiErrorNote = `\n\n⚠️ *(Info Token GitHub: ${data?.error?.message || "Pastikan Account Permissions -> Models diset ke Read-only"})*`;
           }
         } else if (apiKey.startsWith("sk-or-")) {
           const orMessages = [
@@ -7355,13 +7358,17 @@ let lastSent = "";
           const data = await res.json();
           if (res.ok && data?.choices?.[0]?.message?.content) {
             reply = data.choices[0].message.content;
+          } else {
+            apiErrorNote = `\n\n⚠️ *(Info OpenRouter: ${data?.error?.message || "Periksa key OpenRouter"})*`;
           }
         }
-      } catch (e) {}
+      } catch (e) {
+        apiErrorNote = `\n\n⚠️ *(Koneksi jaringan ke server AI terganggu, beralih ke Panduan Lokal)*`;
+      }
 
       if (!reply) {
         inAppAiHistory.pop();
-        reply = window.getSmartOfflineReply(text);
+        reply = window.getSmartOfflineReply(text) + apiErrorNote;
       } else {
         inAppAiHistory.push({ role: "model", parts: [{ text: reply }] });
       }
