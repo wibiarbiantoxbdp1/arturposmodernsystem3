@@ -7039,11 +7039,10 @@ let lastSent = "";
     };
   </script>
 
-  <!-- ========================================================================= -->
-  <!-- WIDGET PANDUAN KASIR & OWNER AI (PLAN A - AMAN UNTUK GITHUB)              -->
+ <!-- ========================================================================= -->
+  <!-- WIDGET PANDUAN KASIR & OWNER AI (MENDUKUNG GITHUB TOKEN & OFFLINE MODE)   -->
   <!-- ========================================================================= -->
   <div id="inapp-artur-ai-widget" class="fixed bottom-4 right-4 z-[90] flex flex-col items-end print:hidden">
-    <!-- Jendela Chat Panduan Kasir & Owner -->
     <div id="inapp-ai-window" class="hidden mb-3 w-[calc(100vw-2rem)] sm:w-[385px] h-[490px] max-h-[75vh] bg-slate-900 border border-cyan-500/40 rounded-3xl shadow-2xl flex flex-col overflow-hidden">
       <!-- Header -->
       <div class="px-4 py-3 bg-gradient-to-r from-[#0B132B] to-[#003459] border-b border-cyan-500/30 flex items-center justify-between shrink-0">
@@ -7057,13 +7056,13 @@ let lastSent = "";
           </div>
         </div>
         <div class="flex items-center gap-1">
-          <button type="button" onclick="setGeminiApiKeyManual()" title="Atur API Key Gemini" class="text-[10px] font-bold bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 px-2 py-1 rounded-lg">🔑 Key</button>
+          <button type="button" onclick="setGeminiApiKeyManual()" title="Atur Token AI" class="text-[10px] font-bold bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 px-2 py-1 rounded-lg">🔑 Key</button>
           <button type="button" onclick="resetInAppAiChat()" class="text-[10px] font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 px-2 py-1 rounded-lg">Reset</button>
           <button type="button" onclick="toggleInAppAiWidget(false)" class="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800">✕</button>
         </div>
       </div>
 
-      <!-- Tombol Pertanyaan Cepat Operasional Kasir -->
+      <!-- Tombol Pertanyaan Cepat -->
       <div class="px-3 py-2 bg-slate-950 border-b border-slate-800 flex items-center gap-1.5 overflow-x-auto shrink-0 text-[10px]">
         <button type="button" onclick="askInAppAi('Bagaimana cara tutup shift kasir kalau uang laci selisih?')" class="shrink-0 px-2.5 py-1 rounded-full bg-slate-800 hover:bg-cyan-500/20 text-cyan-300 border border-slate-700 font-semibold">
           💰 Selisih Kas Shift
@@ -7109,20 +7108,19 @@ let lastSent = "";
     </button>
   </div>
 
-  <!-- Modal Pengaturan API Key Gemini (Pengganti prompt() agar jalan di Desktop .exe / Electron) -->
+  <!-- Modal Pengaturan Token AI -->
   <div id="gemini-key-modal" class="hidden fixed inset-0 z-[100] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 print:hidden">
     <div class="w-full max-w-md bg-slate-900 border border-cyan-500/40 rounded-3xl p-5 shadow-2xl space-y-4">
       <div class="flex items-center justify-between">
-        <h3 class="text-sm font-black text-white">🔑 Pengaturan API Key Gemini AI</h3>
+        <h3 class="text-sm font-black text-white">🔑 Pengaturan Token AI</h3>
         <button type="button" onclick="closeGeminiKeyModal()" class="text-slate-400 hover:text-white text-sm px-2">✕</button>
       </div>
       <p class="text-xs text-slate-300 leading-relaxed">
-        Tempelkan Google Gemini API Key Anda. Kunci disimpan secara lokal di perangkat kasir ini dan tidak pernah dikirim ke repositori publik.
+        Tempelkan <strong>GitHub Token (github_pat_... / ghp_...)</strong> atau OpenRouter Key (sk-or-...). Jika dikosongkan, AI tetap aktif otomatis memakai Mode Panduan Lokal.
       </p>
-      <input type="password" id="gemini-key-modal-input" placeholder="Tempel API Key Gemini di sini..." class="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-cyan-500">
-      <div id="gemini-key-modal-status" class="text-[11px] text-emerald-400 hidden"></div>
+      <input type="password" id="gemini-key-modal-input" placeholder="Tempel github_pat_... di sini" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-cyan-500">
       <div class="flex justify-end gap-2 pt-1">
-        <button type="button" onclick="clearGeminiApiKey()" class="px-3 py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-xs font-bold">Hapus Key</button>
+        <button type="button" onclick="clearGeminiApiKey()" class="px-3 py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-xs font-bold">Reset ke Offline</button>
         <button type="button" onclick="closeGeminiKeyModal()" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold">Batal</button>
         <button type="button" onclick="saveGeminiApiKeyFromModal()" class="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-black">Simpan Key</button>
       </div>
@@ -7133,6 +7131,51 @@ let lastSent = "";
     let inAppAiHistory = [];
     let inAppAiBusy = false;
     let inAppAiOpen = false;
+
+    const ARTUR_LOCAL_KB = [
+      {
+        keywords: ["shift", "selisih", "laci", "modal", "buka", "tutup"],
+        answer: "**Panduan Buka & Tutup Shift Kasir:**\n1. **Buka Shift:** Klik tombol **Shift Kasir** di header atas → masukkan **Modal Awal Laci** → klik **Mulai Shift**.\n2. **Tutup Shift:** Saat tutup toko, klik **Shift Kasir** → masukkan **Kas Fisik Aktual** sesuai uang tunai di laci.\n3. **Jika Ada Selisih:** Isi **Catatan / Berita Acara Selisih** sebelum klik **Tutup Shift & Kunci Laporan** agar tercatat di jurnal."
+      },
+      {
+        keywords: ["petty", "kas", "es", "galon", "pengeluaran", "keluar", "in/out", "kecil"],
+        answer: "**Panduan Kas In/Out (Petty Cash Laci):**\n1. Di layar **Kasir / Front Office**, klik tombol **Kas In/Out** (atau menu **Jurnal & Akuntansi**).\n2. Pilih **Pengeluaran Kas Kecil (Kas Out)**, pilih **Akun Beban**, isi nominal dan keterangan (misal *Beli es batu & galon*).\n3. Klik **Simpan & Posting Jurnal**."
+      },
+      {
+        keywords: ["qris", "edc", "settlement", "mdr", "cair", "potongan", "bank", "piutang"],
+        answer: "**Panduan Settlement QRIS & EDC:**\n1. Buka menu **Jurnal & Akuntansi** → klik **Settlement QRIS/EDC**.\n2. Pilih **Piutang QRIS** atau **Piutang EDC**, isi **Total Batch Kotor** & **Potongan MDR Bank**, lalu pilih **Rekening Bank Tujuan** dan klik **Posting Jurnal Settlement**."
+      },
+      {
+        keywords: ["bom", "resep", "bahan", "baku", "stok", "hpp", "fnb", "takaran"],
+        answer: "**Panduan Bahan Baku & Resep BOM:**\n1. Pastikan Mode Usaha diset ke **F&B / Resto / Cafe**.\n2. Buka **Bahan Baku & Resep BOM** → daftarkan stok mentah → klik **+ Atur / Edit Resep BOM** pada menu jual dan masukkan takarannya."
+      },
+      {
+        keywords: ["scan", "hp", "barcode", "kamera", "wireless", "scanner", "qr"],
+        answer: "**Panduan Scan HP (Wireless Barcode Scanner):**\n1. Di layar Kasir, klik tombol **Scan HP** di samping kolom pencarian.\n2. Scan QR Code menggunakan kamera HP untuk membuka halaman **Handheld Scanner**."
+      },
+      {
+        keywords: ["printer", "thermal", "struk", "print", "bluetooth", "58", "80", "ip", "lisensi"],
+        answer: "**Panduan Printer Thermal & Lisensi:**\n1. Buka menu **Pengaturan, Print & Lisensi** → pilih kertas **58mm** atau **80mm** dan mode koneksi (**Browser**, **Bluetooth**, **IP TCP 9100**, atau **Serial COM**).\n2. Masukkan kode lisensi di kolom **Lisensi** lalu klik **Aktivasi**."
+      }
+    ];
+
+    function getSmartOfflineReply(query) {
+      const q = String(query || "").toLowerCase();
+      let bestMatch = null;
+      let bestScore = 0;
+      for (const item of ARTUR_LOCAL_KB) {
+        let score = 0;
+        for (const kw of item.keywords) {
+          if (q.includes(kw)) score += 1;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestMatch = item;
+        }
+      }
+      if (bestMatch && bestScore > 0) return bestMatch.answer;
+      return "Saya siap membantu operasional **ARTUR POS**! Tanyakan seputar **Shift Kasir**, **Petty Cash**, **Settlement QRIS/EDC**, **Resep BOM**, **Scan HP**, atau **Printer Thermal**.\n\nButuh bantuan langsung? Hubungi WhatsApp Support **0877-2697-8535** (https://wa.me/6287726978535).";
+    }
 
     function getGeminiApiKey() {
       return (
@@ -7145,10 +7188,8 @@ let lastSent = "";
     function setGeminiApiKeyManual() {
       const modal = document.getElementById("gemini-key-modal");
       const inp = document.getElementById("gemini-key-modal-input");
-      const st = document.getElementById("gemini-key-modal-status");
       if (!modal || !inp) return;
       inp.value = getGeminiApiKey();
-      if (st) st.classList.add("hidden");
       modal.classList.remove("hidden");
       inp.focus();
     }
@@ -7183,20 +7224,7 @@ let lastSent = "";
       const storeName = (typeof appState !== "undefined" && appState?.config?.storeName) ? appState.config.storeName : "Outlet ARTUR POS";
       const bizMode = (typeof appState !== "undefined" && appState?.config?.businessMode) ? appState.config.businessMode : "FNB";
       const userRole = (typeof currentUser !== "undefined" && currentUser?.role) ? currentUser.role : "Kasir / Owner";
-      return `
-Kamu adalah Asisten Panduan Operasional (In-App Copilot) di dalam aplikasi kasir ARTUR POS.
-Konteks sesi saat ini: Nama Toko = "${storeName}", Mode Usaha = "${bizMode}", Jabatan Pengguna = "${userRole}".
-
-TUGAS UTAMA:
-Berikan panduan langkah demi langkah yang singkat, jelas, dan langsung merujuk ke nama tombol & menu asli di aplikasi ARTUR POS:
-1. Buka & Tutup Shift: Klik tombol "Shift Kasir" di header atas -> masukkan Modal Awal Laci -> saat pulang klik "Tutup Shift" & isi berita acara jika ada selisih kas.
-2. Kas In/Out (Petty Cash): Di layar "Kasir / Front Office" klik tombol "Kas In/Out" (atau via menu "Jurnal & Akuntansi") -> pilih Pengeluaran Kas Kecil -> pilih akun beban & isi keterangan (misal beli es batu/galon) -> Simpan & Posting Jurnal.
-3. Settlement QRIS & EDC: Masuk menu "Jurnal & Akuntansi" -> klik "Settlement QRIS/EDC" -> pilih sumber piutang QRIS atau EDC -> isi Total Batch Kotor & Potongan MDR Bank -> klik Posting Jurnal Settlement.
-4. Resep BOM & Bahan Baku (Mode F&B): Masuk menu "Bahan Baku & Resep BOM" -> pastikan bahan mentah sudah terdaftar -> klik "+ Atur / Edit Resep BOM" untuk menghubungkan takaran bahan ke menu jual.
-5. Scan HP (Wireless Barcode Scanner): Di layar Kasir klik tombol "Scan HP" di sebelah kolom pencarian -> scan QR Code pakai kamera HP untuk menjadikan HP sebagai scanner barcode nirkabel.
-6. Printer Thermal & Lisensi: Masuk menu "Pengaturan, Print & Lisensi" untuk memilih ukuran kertas 58mm/80mm, koneksi Browser/Bluetooth/IP TCP Port 9100/Serial COM, atau memasukkan kode lisensi ACTIVE.
-7. Bantuan Lanjutan: Jika butuh bantuan admin manusia, hubungi WhatsApp Support resmi ARTUR POS di 0877-2697-8535 (https://wa.me/6287726978535).
-`;
+      return `Kamu adalah Asisten Panduan Operasional di aplikasi kasir ARTUR POS (Toko: "${storeName}", Mode: "${bizMode}", User: "${userRole}"). Jawab singkat, ramah, bahasa Indonesia, dan merujuk ke tombol asli ARTUR POS (Shift Kasir, Kas In/Out, Settlement QRIS/EDC, Bahan Baku & Resep BOM, Scan HP, Pengaturan Print & Lisensi). Support WA: 0877-2697-8535.`;
     }
 
     function toggleInAppAiWidget(force) {
@@ -7220,9 +7248,7 @@ Berikan panduan langkah demi langkah yang singkat, jelas, dan langsung merujuk k
 
     function formatInAppAiHtml(text) {
       return String(text || "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
         .replace(/\*\*(.*?)\*\*/g, '<strong class="font-bold text-white">$1</strong>')
         .replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer" class="text-cyan-400 underline">$1</a>')
         .replace(/\n/g, "<br>");
@@ -7244,18 +7270,9 @@ Berikan panduan langkah demi langkah yang singkat, jelas, dan langsung merujuk k
 
       const apiKey = getGeminiApiKey();
       if (!apiKey) {
-        if (typing) typing.classList.add("hidden");
+        const offlineReply = getSmartOfflineReply(text);
         if (box) {
-          box.innerHTML += `
-            <div class="flex items-start gap-2">
-              <div class="w-7 h-7 rounded-xl bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-[10px] font-black text-cyan-300 shrink-0">AI</div>
-              <div class="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl rounded-tl-sm px-3.5 py-2.5 leading-relaxed max-w-[85%] space-y-2">
-                <p>Fitur AI belum terhubung dengan API Key pada perangkat ini.</p>
-                <button type="button" onclick="setGeminiApiKeyManual()" class="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-extrabold text-[11px] transition">
-                  🔑 Masukkan API Key Gemini
-                </button>
-              </div>
-            </div>`;
+          box.innerHTML += `<div class="flex items-start gap-2"><div class="w-7 h-7 rounded-xl bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-[10px] font-black text-cyan-300 shrink-0">AI</div><div class="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl rounded-tl-sm px-3.5 py-2.5 leading-relaxed max-w-[85%]">${formatInAppAiHtml(offlineReply)}</div></div>`;
           box.scrollTop = box.scrollHeight;
         }
         inAppAiBusy = false;
@@ -7265,54 +7282,70 @@ Berikan panduan langkah demi langkah yang singkat, jelas, dan langsung merujuk k
       inAppAiHistory.push({ role: "user", parts: [{ text }] });
       if (typing) typing.classList.remove("hidden");
 
-      // Deteksi otomatis endpoint Google AI berdasarkan format API Key (AQ. vs AIza)
-      const isExpressKey = apiKey.startsWith("AQ.");
-      const models = ["gemini-2.5-flash", "gemini-2.0-flash"];
       let reply = "";
-      let lastErrorDetail = "";
-
-      for (const modelName of models) {
-        const url = isExpressKey
-          ? `https://aiplatform.googleapis.com/v1/publishers/google/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`
-          : `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-        try {
-          const res = await fetch(url, {
+      try {
+        if (apiKey.startsWith("ghp_") || apiKey.startsWith("github_pat_")) {
+          const ghMessages = [
+            { role: "system", content: getInAppSystemPrompt() },
+            ...inAppAiHistory.map((m) => ({
+              role: m.role === "model" ? "assistant" : "user",
+              content: m.parts?.[0]?.text || ""
+            }))
+          ];
+          const res = await fetch("https://models.inference.ai.azure.com/chat/completions", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": `Bearer ${apiKey}`
+            },
             body: JSON.stringify({
-              contents: inAppAiHistory,
-              systemInstruction: { parts: [{ text: getInAppSystemPrompt() }] }
+              model: "gpt-4o-mini",
+              messages: ghMessages,
+              temperature: 0.4,
+              max_tokens: 700
             })
           });
           const data = await res.json();
-          if (!res.ok) {
-            lastErrorDetail = data?.error?.message || `HTTP ${res.status}`;
-            if (res.status === 400 && /API key not valid/i.test(lastErrorDetail)) break;
-            continue;
+          if (res.ok && data?.choices?.[0]?.message?.content) {
+            reply = data.choices[0].message.content;
           }
-          const out = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (out) {
-            reply = out;
-            break;
+        } else if (apiKey.startsWith("sk-or-")) {
+          const orMessages = [
+            { role: "system", content: getInAppSystemPrompt() },
+            ...inAppAiHistory.map((m) => ({
+              role: m.role === "model" ? "assistant" : "user",
+              content: m.parts?.[0]?.text || ""
+            }))
+          ];
+          const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": `Bearer ${apiKey}`
+            },
+            body: JSON.stringify({
+              model: "meta-llama/llama-3.3-70b-instruct:free",
+              messages: orMessages
+            })
+          });
+          const data = await res.json();
+          if (res.ok && data?.choices?.[0]?.message?.content) {
+            reply = data.choices[0].message.content;
           }
-        } catch (e) {
-          lastErrorDetail = e?.message || "Gagal terhubung ke server Google";
         }
-      }
+      } catch (e) {}
 
       if (!reply) {
         inAppAiHistory.pop();
-        reply = `Gagal terhubung ke Gemini AI.\nDetail: ${lastErrorDetail || "Periksa koneksi internet atau masa aktif API Key"}\n\nKlik tombol **🔑 Key** di atas untuk memeriksa API Key, atau hubungi WhatsApp Support ARTUR POS di **0877-2697-8535** (https://wa.me/6287726978535).`;
+        reply = getSmartOfflineReply(text);
+      } else {
+        inAppAiHistory.push({ role: "model", parts: [{ text: reply }] });
       }
 
       if (typing) typing.classList.add("hidden");
       if (box) {
         box.innerHTML += `<div class="flex items-start gap-2"><div class="w-7 h-7 rounded-xl bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-[10px] font-black text-cyan-300 shrink-0">AI</div><div class="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl rounded-tl-sm px-3.5 py-2.5 leading-relaxed max-w-[85%]">${formatInAppAiHtml(reply)}</div></div>`;
         box.scrollTop = box.scrollHeight;
-      }
-      if (reply && !reply.startsWith("Gagal terhubung")) {
-        inAppAiHistory.push({ role: "model", parts: [{ text: reply }] });
       }
       inAppAiBusy = false;
     }
