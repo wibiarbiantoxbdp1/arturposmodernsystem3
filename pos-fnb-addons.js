@@ -1,12 +1,13 @@
 /**
  * ============================================================================
- * ARTUR POS - F&B ENTERPRISE ADD-ONS MODULE (FULL EDITION)
+ * ARTUR POS - F&B ENTERPRISE ADD-ONS MODULE (FULL EDITION - MULTI-TENANT SYNC)
  * Terintegrasi penuh dengan index.html (switchTab, cart, appState, Supabase)
  * Mencakup:
  * 1. Denah Meja (Kosong, Terisi, Minta Bill), Transfer Meja, Merge Table & Split Bill
  * 2. Setup Upload Foto Menu (Auto-Compress), Deskripsi, Varian & Add-On Modifier (BOM)
  * 3. Self-Order QR Meja Bergambar + Tombol Panggil Pelayan / Minta Bill Real-time
  * 4. Kitchen Display System (KDS) Web + Live Timer + Standalone Tablet Mode
+ * 5. CRM Loyalty Member & Poin + Isolasi & Sinkronisasi Otomatis per Kode Lisensi
  * ============================================================================
  */
 
@@ -21,15 +22,17 @@
     activeArea: "SEMUA",
     selectedTableId: null,
     activeBillIdForPos: null,
-    splitPartialContext: null, // { parentBillId, selectedItems: [{ idx, qty }] }
-    kdsFilterStatus: "ACTIVE", // ACTIVE | SELESAI
-    kdsStationFilter: "ALL", // ALL | KITCHEN | BAR | PASTRY
+    splitPartialContext: null,
+    kdsFilterStatus: "ACTIVE",
+    kdsStationFilter: "ALL",
     qrCart: [],
     qrActiveCategory: "SEMUA",
     qrSearchQuery: "",
     selectedMemberId: null,
     redeemPointsUsed: 0,
     realtimeChannel: null,
+    subscribedTenantId: null,
+    activeTenantId: null,
     kdsTimerInterval: null
   };
 
@@ -45,14 +48,15 @@
     const orderTenant = params.get("order_tenant") || (params.get("mode") === "qr" ? params.get("tenant") : null);
     const tableParam = params.get("table");
 
-    // Mode 1: Layar Tablet Dapur / Bar Mandiri (?kds_tenant=...&station=KITCHEN|BAR|PASTRY)
+    // Mode 1: Layar Tablet Dapur / Bar Mandiri
     if (kdsTenant) {
       fnbState.initialized = true;
       fnbState.kdsStationFilter = kdsStation;
       launchStandaloneKdsScreen(kdsTenant, kdsStation);
       return;
     }
-      // Mode 2: Halaman Self-Order Pelanggan via QR Meja (?mode=qr&tenant=...&table=...)
+
+    // Mode 2: Halaman Self-Order Pelanggan via QR Meja
     if (orderTenant && tableParam) {
       fnbState.initialized = true;
       ensureStandaloneModalFallback();
@@ -60,22 +64,24 @@
       return;
     }
 
-    // Mode 3: Aplikasi Kasir Utama (tunggu hingga state & sidebar-nav siap)
+    // Mode 3: Aplikasi Kasir Utama
     const bootTimer = setInterval(() => {
       const coreState = getCoreAppState();
       if (coreState && document.getElementById("sidebar-nav")) {
         clearInterval(bootTimer);
         fnbState.initialized = true;
+        fnbState.activeTenantId = getFnbTenantId();
 
         loadFnbLocalCache();
-        seedDefaultTablesIfEmpty();
         ensureFnbAccountingCoa();
         ensureCrmLoyaltyStore();
         injectSidebarNavigation();
         hookCorePosFunctions();
         startPersistentDomWatcher();
         setupFnbSupabaseRealtime();
-        pullFnbFromCloud();
+        pullFnbFromCloud().then(() => {
+          seedDefaultTablesIfEmpty();
+        });
         startKdsLiveTimer();
         startFnbBackgroundPolling();
 
@@ -116,12 +122,26 @@
 
   function startFnbBackgroundPolling() {
     setInterval(() => {
+      checkFnbTenantChangeAndResync();
       pullFnbFromCloud();
-    }, 6000);
+
+      const badgeCrm = document.getElementById("badge-crm-members");
+      if (badgeCrm) {
+        badgeCrm.textContent = String((getCoreAppState()?.members || []).length);
+      }
+
+      if (getActiveTabName() === "crm_members" && !document.querySelector("#modal-backdrop:not(.hidden)")) {
+        const tbody = document.querySelector("#module-container table tbody");
+        const membersCount = (getCoreAppState()?.members || []).length;
+        if (tbody && tbody.children.length !== membersCount) {
+          renderCrmMembersView();
+        }
+      }
+    }, 4000);
   }
 
   // ==========================================================================
-  // 2B. ENGINE JURNAL AKUNTANSI STANDAR F&B & RITEL (PSAK / SAK EMKM)
+  // 2B. ENGINE JURNAL AKUNTANSI STANDAR F&B & RITEL
   // ==========================================================================
   function ensureFnbAccountingCoa() {
     const st = getCoreAppState();
@@ -190,63 +210,23 @@
     const entries = [];
 
     if (grandTotal > 0) {
-      entries.push({
-        accountCode: debitAssetCode,
-        accountName: debitAssetName,
-        debit: grandTotal,
-        credit: 0
-      });
+      entries.push({ accountCode: debitAssetCode, accountName: debitAssetName, debit: grandTotal, credit: 0 });
     }
-
     if (discountAmount > 0) {
-      entries.push({
-        accountCode: "4102",
-        accountName: "Potongan & Diskon Penjualan",
-        debit: discountAmount,
-        credit: 0
-      });
+      entries.push({ accountCode: "4102", accountName: "Potongan & Diskon Penjualan", debit: discountAmount, credit: 0 });
     }
-
     if (netSales + discountAmount > 0) {
-      entries.push({
-        accountCode: "4101",
-        accountName: "Pendapatan Penjualan F&B / Ritel",
-        debit: 0,
-        credit: netSales + discountAmount
-      });
+      entries.push({ accountCode: "4101", accountName: "Pendapatan Penjualan F&B / Ritel", debit: 0, credit: netSales + discountAmount });
     }
-
     if (taxAmount > 0) {
-      entries.push({
-        accountCode: "2101",
-        accountName: "Utang Pajak Restoran (PB1 / PPN)",
-        debit: 0,
-        credit: taxAmount
-      });
+      entries.push({ accountCode: "2101", accountName: "Utang Pajak Restoran (PB1 / PPN)", debit: 0, credit: taxAmount });
     }
-
     if (serviceAmount > 0) {
-      entries.push({
-        accountCode: "2102",
-        accountName: "Utang Service Charge Karyawan",
-        debit: 0,
-        credit: serviceAmount
-      });
+      entries.push({ accountCode: "2102", accountName: "Utang Service Charge Karyawan", debit: 0, credit: serviceAmount });
     }
-
     if (totalCogs > 0) {
-      entries.push({
-        accountCode: "5101",
-        accountName: "Harga Pokok Penjualan (HPP / COGS)",
-        debit: totalCogs,
-        credit: 0
-      });
-      entries.push({
-        accountCode: "1301",
-        accountName: "Persediaan Barang Dagang & Bahan Baku",
-        debit: 0,
-        credit: totalCogs
-      });
+      entries.push({ accountCode: "5101", accountName: "Harga Pokok Penjualan (HPP / COGS)", debit: totalCogs, credit: 0 });
+      entries.push({ accountCode: "1301", accountName: "Persediaan Barang Dagang & Bahan Baku", debit: 0, credit: totalCogs });
     }
 
     if (entries.length >= 2) {
@@ -258,7 +238,6 @@
         description: `Penjualan ${tx.invoice || tx.id} (${tx.customerName || "Tamu"}) - Auto Jurnal F&B`,
         entries: entries
       });
-
       persistCoreStateToCloud();
     }
   }
@@ -270,22 +249,12 @@
     const st = getCoreAppState();
     if (!st) return;
     if (!Array.isArray(st.members)) {
-      st.members = [
-        {
-          id: "MBR-001",
-          name: "Pelanggan Umum VIP",
-          phone: "081200000001",
-          points: 25,
-          totalSpent: 250000,
-          tier: "SILVER",
-          joinedAt: new Date().toISOString()
-        }
-      ];
+      st.members = [];
     }
     if (!st.loyaltyConfig) {
       st.loyaltyConfig = {
-        earnRateRp: 10000, // Setiap belanja Rp 10.000 dapat 1 poin
-        pointValueRp: 500  // 1 poin bernilai diskon Rp 500
+        earnRateRp: 10000,
+        pointValueRp: 500
       };
     }
   }
@@ -544,13 +513,45 @@
     }
   }
 
+  // Normalisasi ID Tenant selalu memakai kode lisensi murni (tanpa prefix TENANT_)
   function getFnbTenantId() {
-    try {
-      if (typeof getTenantDocId === "function") return getTenantDocId();
-    } catch (e) {}
     const st = getCoreAppState();
-    const code = st?.license?.code || "DEFAULT_TENANT";
-    return String(code).trim().toUpperCase();
+    const rawCode = st?.license?.code || "DEFAULT_TENANT";
+    return String(rawCode).trim().toUpperCase().replace(/^TENANT_/, "");
+  }
+
+  // Deteksi otomatis perpindahan kode lisensi agar Denah Meja, Open Bill & KDS terisolasi per lisensi
+  function checkFnbTenantChangeAndResync() {
+    const currentTenant = getFnbTenantId();
+    if (!currentTenant || currentTenant === "DEFAULT_TENANT") return;
+
+    if (fnbState.activeTenantId && fnbState.activeTenantId !== currentTenant) {
+      fnbState.activeTenantId = currentTenant;
+      fnbState.tables = [];
+      fnbState.openBills = [];
+      fnbState.kdsOrders = [];
+      fnbState.activeBillIdForPos = null;
+      fnbState.splitPartialContext = null;
+      fnbState.selectedTableId = null;
+
+      if (fnbState.realtimeChannel) {
+        const sb = getSupaClient();
+        try { if (sb) sb.removeChannel(fnbState.realtimeChannel); } catch (e) {}
+        fnbState.realtimeChannel = null;
+        fnbState.subscribedTenantId = null;
+      }
+
+      loadFnbLocalCache();
+      ensureCrmLoyaltyStore();
+      setupFnbSupabaseRealtime();
+      pullFnbFromCloud(currentTenant).then(() => {
+        seedDefaultTablesIfEmpty();
+        updateSidebarBadges();
+        rerenderPosScreen();
+      });
+    } else if (!fnbState.activeTenantId) {
+      fnbState.activeTenantId = currentTenant;
+    }
   }
 
   function getSupaClient() {
@@ -632,12 +633,12 @@
     ];
 
     fnbState.tables = defaults.map((d, idx) => ({
-      id: "TBL-" + (idx + 1) + "-" + Date.now(),
+      id: "TBL-" + tenantId + "-" + (idx + 1),
       tenant_id: tenantId,
       table_number: d.number,
       area_name: d.area,
       capacity: d.cap,
-      status: "KOSONG", // KOSONG | TERISI | MENUNGGU_BILL
+      status: "KOSONG",
       active_bill_id: null,
       merged_into_table_id: null,
       updated_at: new Date().toISOString()
@@ -650,11 +651,8 @@
   async function pullFnbFromCloud(overrideTenantId) {
     const sb = getSupaClient();
     if (!sb) return;
-    const rawTenant = String(overrideTenantId || getFnbTenantId()).trim().toUpperCase();
-    const tenantCandidates = [
-      rawTenant,
-      rawTenant.startsWith("TENANT_") ? rawTenant.replace(/^TENANT_/, "") : "TENANT_" + rawTenant
-    ];
+    const rawTenant = String(overrideTenantId || getFnbTenantId()).trim().toUpperCase().replace(/^TENANT_/, "");
+    const tenantCandidates = [rawTenant, "TENANT_" + rawTenant];
 
     try {
       const [tblRes, billRes, kdsRes] = await Promise.all([
@@ -669,49 +667,67 @@
       ]);
 
       if (Array.isArray(tblRes.data) && tblRes.data.length > 0) {
-        // Gabungkan status meja dari cloud ke state lokal
+        const mergedTables = [];
         tblRes.data.forEach((cloudTbl) => {
-          const localIdx = fnbState.tables.findIndex(
+          const normalizedTbl = { ...cloudTbl, tenant_id: rawTenant };
+          const localMatch = fnbState.tables.find(
             (t) =>
               t.id === cloudTbl.id ||
               String(t.table_number || "").trim().toUpperCase() === String(cloudTbl.table_number || "").trim().toUpperCase()
           );
-          if (localIdx >= 0) {
-            fnbState.tables[localIdx] = { ...fnbState.tables[localIdx], ...cloudTbl };
-          } else {
-            fnbState.tables.push(cloudTbl);
-          }
+          mergedTables.push(localMatch ? { ...localMatch, ...normalizedTbl } : normalizedTbl);
         });
+        fnbState.tables = mergedTables;
       }
 
       if (Array.isArray(billRes.data)) {
-        // Pastikan setiap open bill aktif (termasuk dari QR Self-Order) menandai mejanya sebagai TERISI
+        const cloudOpenMap = new Map();
         billRes.data.forEach((cloudBill) => {
-          const bIdx = fnbState.openBills.findIndex((b) => b.id === cloudBill.id);
-          if (bIdx >= 0) fnbState.openBills[bIdx] = cloudBill;
-          else fnbState.openBills.unshift(cloudBill);
+          const normalizedBill = { ...cloudBill, tenant_id: rawTenant };
+          cloudOpenMap.set(normalizedBill.id, normalizedBill);
 
           const matchedTbl = fnbState.tables.find(
             (t) =>
-              t.id === cloudBill.table_id ||
-              String(t.table_number || "").trim().toUpperCase() === String(cloudBill.table_number || "").trim().toUpperCase()
+              t.id === normalizedBill.table_id ||
+              String(t.table_number || "").trim().toUpperCase() === String(normalizedBill.table_number || "").trim().toUpperCase()
           );
           if (matchedTbl && matchedTbl.status === "KOSONG") {
             matchedTbl.status = "TERISI";
-            matchedTbl.active_bill_id = cloudBill.id;
+            matchedTbl.active_bill_id = normalizedBill.id;
           }
         });
-        // Tandai bill yang sudah PAID/VOID di cloud
-        const cloudOpenIds = new Set(billRes.data.map((b) => b.id));
-        fnbState.openBills = fnbState.openBills.filter((b) => b.status !== "OPEN" || cloudOpenIds.has(b.id) || String(b.id).startsWith("BILL-"));
+
+        const nowMs = Date.now();
+        const recentLocalOnly = fnbState.openBills.filter((b) => {
+          if (b.status !== "OPEN" || cloudOpenMap.has(b.id)) return false;
+          const ageMs = nowMs - new Date(b.updated_at || b.opened_at || 0).getTime();
+          return ageMs < 10000;
+        });
+
+        fnbState.openBills = [...Array.from(cloudOpenMap.values()), ...recentLocalOnly];
+
+        const activeBillIds = new Set(fnbState.openBills.filter((b) => b.status === "OPEN").map((b) => b.id));
+        fnbState.tables.forEach((t) => {
+          if (t.status !== "KOSONG" && t.active_bill_id && !activeBillIds.has(t.active_bill_id)) {
+            t.status = "KOSONG";
+            t.active_bill_id = null;
+            t.merged_into_table_id = null;
+          }
+        });
       }
 
-      if (Array.isArray(kdsRes.data) && kdsRes.data.length > 0) {
+      if (Array.isArray(kdsRes.data)) {
+        const cloudKdsMap = new Map();
         kdsRes.data.forEach((cloudKds) => {
-          const kIdx = fnbState.kdsOrders.findIndex((k) => k.id === cloudKds.id);
-          if (kIdx >= 0) fnbState.kdsOrders[kIdx] = cloudKds;
-          else fnbState.kdsOrders.unshift(cloudKds);
+          cloudKdsMap.set(cloudKds.id, { ...cloudKds, tenant_id: rawTenant });
         });
+        const nowMs = Date.now();
+        const recentLocalKds = fnbState.kdsOrders.filter((k) => {
+          if (cloudKdsMap.has(k.id)) return false;
+          const ageMs = nowMs - new Date(k.created_at || 0).getTime();
+          return ageMs < 10000;
+        });
+        fnbState.kdsOrders = [...Array.from(cloudKdsMap.values()), ...recentLocalKds];
       }
 
       saveFnbLocalCache();
@@ -725,32 +741,43 @@
   async function syncTablesToCloud(tablesList) {
     const sb = getSupaClient();
     if (!sb || !Array.isArray(tablesList) || !tablesList.length) return;
+    const cleanTenant = getFnbTenantId();
+    const payload = tablesList.map((t) => ({ ...t, tenant_id: cleanTenant }));
     try {
-      await sb.from("artur_tables").upsert(tablesList, { onConflict: "id" });
+      await sb.from("artur_tables").upsert(payload, { onConflict: "id" });
     } catch (e) {}
   }
 
   async function syncFnbToCloud(billObj, kdsObj) {
     const sb = getSupaClient();
     if (!sb) return;
+    const cleanTenant = getFnbTenantId();
     try {
       if (fnbState.tables.length > 0) {
-        await sb.from("artur_tables").upsert(fnbState.tables, { onConflict: "id" });
+        const tablesPayload = fnbState.tables.map((t) => ({ ...t, tenant_id: cleanTenant }));
+        await sb.from("artur_tables").upsert(tablesPayload, { onConflict: "id" });
       }
       if (billObj) {
-        await sb.from("artur_open_bills").upsert(billObj, { onConflict: "id" });
+        await sb.from("artur_open_bills").upsert({ ...billObj, tenant_id: cleanTenant }, { onConflict: "id" });
       }
       if (kdsObj) {
-        await sb.from("artur_kds_orders").upsert(kdsObj, { onConflict: "id" });
+        await sb.from("artur_kds_orders").upsert({ ...kdsObj, tenant_id: cleanTenant }, { onConflict: "id" });
       }
     } catch (e) {}
   }
 
   function setupFnbSupabaseRealtime() {
     const sb = getSupaClient();
-    if (!sb || fnbState.realtimeChannel) return;
+    if (!sb) return;
     const tenantId = getFnbTenantId();
+    if (fnbState.realtimeChannel && fnbState.subscribedTenantId === tenantId) return;
 
+    if (fnbState.realtimeChannel) {
+      try { sb.removeChannel(fnbState.realtimeChannel); } catch (e) {}
+      fnbState.realtimeChannel = null;
+    }
+
+    fnbState.subscribedTenantId = tenantId;
     try {
       fnbState.realtimeChannel = sb
         .channel("artur-fnb-rt-" + tenantId)
@@ -924,7 +951,6 @@
   }
 
   function hookCorePosFunctions() {
-    // 1. Hook renderSidebarMenu
     if (typeof window.renderSidebarMenu === "function" && !window.renderSidebarMenu._fnbHooked) {
       const origRenderSidebar = window.renderSidebarMenu;
       window.renderSidebarMenu = function () {
@@ -934,7 +960,6 @@
       window.renderSidebarMenu._fnbHooked = true;
     }
 
-    // 2. Hook switchTab
     if (typeof window.switchTab === "function" && !window.switchTab._fnbHooked) {
       const origSwitchTab = window.switchTab;
       window.switchTab = function (tabId) {
@@ -966,7 +991,6 @@
       window.switchTab._fnbHooked = true;
     }
 
-    // 3. Hook renderCurrentModule
     if (typeof window.renderCurrentModule === "function" && !window.renderCurrentModule._fnbHooked) {
       const origRenderModule = window.renderCurrentModule;
       window.renderCurrentModule = function () {
@@ -1005,8 +1029,6 @@
       window.renderCurrentModule._fnbHooked = true;
     }
 
-    // 4. Hook addToCart agar membuka pilihan Varian / Add-on jika tersedia
-    //    serta otomatis menghitung ulang Harga Grosir Bertingkat
     if (typeof window.addToCart === "function" && !window.addToCart._fnbHooked) {
       const origAddToCart = window.addToCart;
       window.addToCart = function (productId) {
@@ -1024,8 +1046,6 @@
       window.addToCart._fnbHooked = true;
     }
 
-    // 5. Hook finalizeTransaction agar meja otomatis kosong setelah bill dibayar lunas,
-    //    memproses poin CRM member, membuat Jurnal Akuntansi, dan menampilkan Struk WA
     if (typeof window.finalizeTransaction === "function" && !window.finalizeTransaction._fnbHooked) {
       const origFinalizeTx = window.finalizeTransaction;
       window.finalizeTransaction = function () {
@@ -1067,7 +1087,6 @@
 
     let hasDomChanged = false;
 
-    // Tambahkan banner informasi di atas daftar produk
     if (!document.getElementById("fnb-menu-setup-banner")) {
       const banner = document.createElement("div");
       banner.id = "fnb-menu-setup-banner";
@@ -1125,14 +1144,13 @@
     if (hasDomChanged && typeof safeIcons === "function") safeIcons();
   }
 
-  // Kompresi gambar otomatis di sisi client (max 500px, JPEG 78%) agar ringan di QR Self-Order & Supabase
   function compressMenuImageFile(file) {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = function (ev) {
         const img = new Image();
         img.onload = function () {
-          const MAX_DIM = 520;
+          const MAX_DIM = 420;
           let width = img.width;
           let height = img.height;
 
@@ -1150,7 +1168,7 @@
           const ctx = canvas.getContext("2d");
           ctx.drawImage(img, 0, 0, width, height);
 
-          const compressedDataUrl = canvas.toDataURL("image/jpeg", 0.78);
+          const compressedDataUrl = canvas.toDataURL("image/jpeg", 0.72);
           resolve(compressedDataUrl);
         };
         img.onerror = reject;
@@ -1177,12 +1195,12 @@
       const sorted = [...prod.wholesaleTiers].sort((a, b) => Number(a.minQty) - Number(b.minQty));
       const normalPrice = Number(prod.price) || 0;
       return sorted
-        .map(
-          (tier, idx) => {
-            const discPct = normalPrice > 0 && tier.unitPrice < normalPrice
+        .map((tier, idx) => {
+          const discPct =
+            normalPrice > 0 && tier.unitPrice < normalPrice
               ? Math.round(((normalPrice - tier.unitPrice) / normalPrice) * 100)
               : 0;
-            return `
+          return `
           <div class="flex items-center justify-between bg-white dark:bg-slate-900 px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-700 shadow-2xs">
             <div class="flex flex-wrap items-center gap-2">
               <span class="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-black text-xs">Min. Beli ${tier.minQty} pcs</span>
@@ -1191,8 +1209,7 @@
             </div>
             <button type="button" onclick="window.removeWholesaleTier('${prod.id}', ${idx})" class="px-2.5 py-1 rounded-lg text-rose-500 hover:bg-rose-500/10 font-bold text-xs">Hapus</button>
           </div>`;
-          }
-        )
+        })
         .join("");
     };
 
@@ -1267,10 +1284,9 @@
           <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
         </div>
 
-        <!-- Bagian 1: Upload Foto Menu & Deskripsi Self-Order -->
         <div class="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3">
           <div class="font-extrabold text-sm flex items-center justify-between">
-            <span>1. Foto Menu &amp; Deskripsi (Tampil di QR Self-Order Pelanggan)</span>
+            <span>1. Foto Menu &amp; Stasiun Dapur</span>
             ${
               prod.imageUrl
                 ? `<button type="button" id="btn-remove-menu-photo" class="text-[11px] font-bold text-rose-500 hover:underline">Hapus Foto</button>`
@@ -1294,7 +1310,7 @@
               <div>
                 <label class="block font-bold mb-1">Upload Foto dari Perangkat (JPG / PNG / WebP)</label>
                 <input type="file" id="input-upload-menu-photo" accept="image/*" class="w-full text-xs file:mr-3 file:py-2 file:px-3.5 file:rounded-xl file:border-0 file:text-xs file:font-extrabold file:bg-amber-500 file:text-navy-950 hover:file:bg-amber-400 cursor-pointer" />
-                <p class="text-[10px] text-slate-400 mt-1">Foto otomatis dikompresi agar cepat dibuka pelanggan di HP.</p>
+                <p class="text-[10px] text-slate-400 mt-1">Foto otomatis dikompresi agar cepat tersinkron ke semua perangkat &amp; QR Meja.</p>
               </div>
               <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <div class="flex items-center gap-2">
@@ -1315,7 +1331,6 @@
           </div>
         </div>
 
-        <!-- Bagian 2: Harga Grosir Bertingkat (Tiered Pricing Ritel & Paket) -->
         <div class="p-4 rounded-2xl bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/60 space-y-3.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -1348,7 +1363,6 @@
           <div class="space-y-2">${renderWholesaleTiersHtml()}</div>
         </div>
 
-        <!-- Bagian 3: Varian & Add-On Modifier -->
         <div class="space-y-3">
           <div class="font-extrabold text-sm">3. Varian, Level &amp; Add-On Topping (Opsional)</div>
           <div class="p-3 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 flex flex-col sm:flex-row gap-2">
@@ -1410,7 +1424,7 @@
         persistCoreStateToCloud();
         rerenderPosScreen();
         if (typeof showToast === "function") {
-          showToast(`Foto & info menu "${prod.name}" tersimpan & tersinkron ke Self-Order QR!`, "success");
+          showToast(`Foto & info menu "${prod.name}" tersimpan & tersinkron ke semua perangkat!`, "success");
         }
         closeModal();
       };
@@ -1669,7 +1683,7 @@
     const stations = Object.keys(groupedByStation);
     if (!stations.length) return [];
 
-    const tickets = stations.map((stationName) => ({
+    return stations.map((stationName) => ({
       id: "KDS-" + stationName + "-" + Date.now() + "-" + Math.random().toString(36).slice(2, 5),
       tenant_id: tenantId,
       bill_id: billId,
@@ -1685,8 +1699,6 @@
       started_at: null,
       completed_at: null
     }));
-
-    return tickets;
   }
 
   function injectPosFnbActionBar() {
@@ -1719,7 +1731,6 @@
           : ""
       }
 
-      <!-- CRM Member & Tukar Poin -->
       <div class="p-2 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 space-y-1.5">
         <div class="flex items-center justify-between text-[10px] font-extrabold text-slate-600 dark:text-slate-300">
           <span>🎁 CRM Member &amp; Poin Loyalty</span>
@@ -1748,7 +1759,6 @@
         }
       </div>
 
-      <!-- Mode Meja / Open Bill -->
       <div class="flex items-center justify-between text-[11px]">
         <span class="font-bold text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
           <i data-lucide="utensils" class="w-3.5 h-3.5 text-amber-500"></i>
@@ -1832,7 +1842,6 @@
     fnbState.splitPartialContext = null;
     if (!parentBill) return;
 
-    // Kurangi qty item yang sudah dibayar pada split bill parsial
     ctx.selectedItems.forEach((sel) => {
       const targetItem = parentBill.items_json[sel.idx];
       if (targetItem) {
@@ -2288,9 +2297,10 @@
       const cap = parseInt(document.getElementById("new-table-cap").value, 10) || 4;
       if (!num) return;
 
+      const tenantId = getFnbTenantId();
       const newTbl = {
-        id: "TBL-" + Date.now(),
-        tenant_id: getFnbTenantId(),
+        id: "TBL-" + tenantId + "-" + Date.now(),
+        tenant_id: tenantId,
         table_number: num,
         area_name: area,
         capacity: cap,
@@ -2540,7 +2550,6 @@
           </div>
 
           <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-            <!-- Pindah Meja -->
             <div class="p-3 rounded-xl border border-amber-500/30 bg-amber-500/5 space-y-2">
               <div class="font-bold text-amber-600 dark:text-amber-300">Pindah Meja (Transfer)</div>
               <select id="fnb-transfer-table-select" class="w-full px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
@@ -2550,7 +2559,6 @@
               <button type="button" onclick="window.fnbActions.transferTable('${bill.id}')" class="w-full py-1.5 rounded-lg bg-amber-500 text-navy-950 font-extrabold">Pindahkan</button>
             </div>
 
-            <!-- Gabung Meja -->
             <div class="p-3 rounded-xl border border-purple-500/30 bg-purple-500/5 space-y-2">
               <div class="font-bold text-purple-600 dark:text-purple-300">Gabung Meja (Merge)</div>
               <select id="fnb-merge-table-select" class="w-full px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
@@ -2560,7 +2568,6 @@
               <button type="button" onclick="window.fnbActions.mergeTable('${bill.id}')" class="w-full py-1.5 rounded-lg bg-purple-600 text-white font-bold">Gabungkan</button>
             </div>
 
-            <!-- Split Bill -->
             <div class="p-3 rounded-xl border border-sky-500/30 bg-sky-500/5 space-y-2">
               <div class="font-bold text-sky-600 dark:text-sky-300">Split Bill (Pisah Tagihan)</div>
               <div class="flex gap-1.5">
@@ -2662,17 +2669,16 @@
     },
 
     voidOpenBill(billId) {
-      const bill = fnbState.openBills.find(b => b.id === billId);
+      const bill = fnbState.openBills.find((b) => b.id === billId);
       if (!bill) return;
-      bill.status = 'VOID';
+      bill.status = "VOID";
       bill.updated_at = new Date().toISOString();
 
-      // Catat jurnal beban Food Waste jika bahan baku sudah terlanjur diproses dapur
       postVoidSpoilageJournal(bill);
 
-      fnbState.tables.forEach(t => {
+      fnbState.tables.forEach((t) => {
         if (t.active_bill_id === billId || t.id === bill.table_id || (bill.merged_tables || []).includes(t.id)) {
-          t.status = 'KOSONG';
+          t.status = "KOSONG";
           t.active_bill_id = null;
           t.merged_into_table_id = null;
           t.updated_at = new Date().toISOString();
@@ -2772,7 +2778,6 @@
           </div>
         </div>
 
-        <!-- Filter Stasiun KDS -->
         <div class="flex items-center gap-2 overflow-x-auto pb-1">
           ${stationsList
             .map((stItem) => {
@@ -2932,6 +2937,7 @@
       document.getElementById(id)?.classList.add("hidden");
     });
 
+    const cleanTenant = String(tenantId || "").trim().toUpperCase().replace(/^TENANT_/, "");
     fnbState.kdsStationFilter = (stationFilter || "ALL").toUpperCase();
 
     let root = document.getElementById("standalone-kds-root");
@@ -2942,19 +2948,24 @@
       document.body.appendChild(root);
     }
 
-    await pullFnbFromCloud(tenantId);
+    await pullFnbFromCloud(cleanTenant);
     startKdsLiveTimer();
+
+    setInterval(async () => {
+      await pullFnbFromCloud(cleanTenant);
+      renderStandaloneKdsBoard();
+    }, 4000);
 
     const sb = getSupaClient();
     if (sb) {
       try {
-        sb.channel("standalone-kds-" + tenantId)
+        sb.channel("standalone-kds-" + cleanTenant)
           .on(
             "postgres_changes",
-            { event: "*", schema: "public", table: "artur_kds_orders", filter: `tenant_id=eq.${tenantId}` },
+            { event: "*", schema: "public", table: "artur_kds_orders", filter: `tenant_id=eq.${cleanTenant}` },
             async () => {
               playFnbNotificationBell();
-              await pullFnbFromCloud(tenantId);
+              await pullFnbFromCloud(cleanTenant);
               renderStandaloneKdsBoard();
             }
           )
@@ -2998,7 +3009,7 @@
   }
 
   // ==========================================================================
-  // 8. HALAMAN SELF-ORDER PELANGGAN VIA QR CODE MEJA (DENGAN FOTO & PANGGIL PELAYAN)
+  // 8. HALAMAN SELF-ORDER PELANGGAN VIA QR CODE MEJA
   // ==========================================================================
   async function launchCustomerQrOrderScreen(tenantId, tableNumber) {
     ["login-screen", "license-lock-screen", "main-app"].forEach((id) => {
@@ -3015,8 +3026,8 @@
     const sb = getSupaClient();
     if (sb) {
       try {
-        const cleanTenant = String(tenantId || "").trim().toUpperCase();
-        const docId = cleanTenant.startsWith("TENANT_") ? cleanTenant : "TENANT_" + cleanTenant;
+        const cleanTenant = String(tenantId || "").trim().toUpperCase().replace(/^TENANT_/, "");
+        const docId = "TENANT_" + cleanTenant;
         const { data } = await sb.from("artur_cloud_state").select("state_json").eq("id", docId).maybeSingle();
         if (data?.state_json) {
           products = (data.state_json.products || []).filter((p) => p.active !== false);
@@ -3050,7 +3061,6 @@
 
       qrRoot.innerHTML = `
         <div class="min-h-screen bg-slate-50 text-slate-900 pb-32">
-          <!-- Top Header -->
           <header class="sticky top-0 z-30 bg-navy-900 text-white px-4 py-3.5 shadow-lg">
             <div class="max-w-2xl mx-auto flex items-center justify-between gap-2">
               <div>
@@ -3071,7 +3081,6 @@
           </header>
 
           <main class="max-w-2xl mx-auto p-4 space-y-4">
-            <!-- Input Nama & Pencarian -->
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs">
               <div>
                 <label class="block text-[11px] font-bold text-slate-500 mb-1">Nama Pemesan</label>
@@ -3087,7 +3096,6 @@
               </div>
             </div>
 
-            <!-- Filter Kategori -->
             <div class="flex items-center gap-2 overflow-x-auto pb-1">
               ${catNames
                 .map((cName) => {
@@ -3101,7 +3109,6 @@
                 .join("")}
             </div>
 
-            <!-- Grid Kartu Menu Bergambar -->
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               ${filteredProds
                 .map((p) => {
@@ -3255,7 +3262,7 @@
         const billId = "BILL-QR-" + Date.now();
         const sub = fnbState.qrCart.reduce((s, i) => s + i.price * i.qty, 0);
 
-        let targetTableId = "TBL-QR-" + cleanTbl;
+        let targetTableId = "TBL-QR-" + cleanTenant + "-" + cleanTbl;
         const sbClient = getSupaClient();
 
         if (sbClient) {
@@ -3335,7 +3342,6 @@
           } catch (e) {}
         }
 
-        // Simpan juga ke cache lokal jika dibuka di browser yang sama
         loadFnbLocalCache();
         fnbState.openBills.unshift(billPayload);
         kdsPayloads.forEach((k) => fnbState.kdsOrders.unshift(k));
@@ -3406,7 +3412,6 @@
           </button>
         </div>
 
-        <!-- Konfigurasi Rasio Poin -->
         <div class="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
           <div>
             <label class="block font-bold mb-1">Belanja Minimum Dapat 1 Poin (Rp)</label>
@@ -3421,7 +3426,6 @@
           </button>
         </div>
 
-        <!-- Tabel Member -->
         <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
           <table class="w-full text-left border-collapse">
             <thead>
