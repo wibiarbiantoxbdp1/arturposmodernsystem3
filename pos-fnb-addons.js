@@ -36,6 +36,42 @@
     kdsTimerInterval: null
   };
 
+  // Ekspos fungsi global agar index.html atau hook lisensi bisa memicu reset instan
+  window.onArturLicenseChanged = function (explicitCode) {
+    const nextCode = String(explicitCode || getFnbTenantId() || "")
+      .trim()
+      .toUpperCase()
+      .replace(/^TENANT_/, "");
+    if (!nextCode || nextCode === "DEFAULT_TENANT") return;
+
+    fnbState.activeTenantId = nextCode;
+    fnbState.tables = [];
+    fnbState.openBills = [];
+    fnbState.kdsOrders = [];
+    fnbState.activeBillIdForPos = null;
+    fnbState.splitPartialContext = null;
+    fnbState.selectedTableId = null;
+
+    if (fnbState.realtimeChannel) {
+      const sb = getSupaClient();
+      try {
+        if (sb) sb.removeChannel(fnbState.realtimeChannel);
+      } catch (e) {}
+      fnbState.realtimeChannel = null;
+      fnbState.subscribedTenantId = null;
+    }
+
+    loadFnbLocalCache(nextCode);
+    ensureFnbAccountingCoa();
+    ensureCrmLoyaltyStore();
+    setupFnbSupabaseRealtime(nextCode);
+    pullFnbFromCloud(nextCode).then(() => {
+      seedDefaultTablesIfEmpty(nextCode);
+      updateSidebarBadges();
+      rerenderPosScreen();
+    });
+  };
+
   // ==========================================================================
   // 1. INISIALISASI & DETEKSI MODE (KASIR / KDS TABLET / QR PELANGGAN)
   // ==========================================================================
@@ -456,16 +492,19 @@
   }
 
   function getCoreAppState() {
+    // Prioritaskan variabel global let appState di index.html agar selalu mendapat referensi terbaru saat ganti lisensi
     try {
-      if (typeof appState !== "undefined" && appState) return appState;
+      if (typeof appState !== "undefined" && appState) {
+        window.appState = appState;
+        return appState;
+      }
     } catch (e) {}
     if (window.appState) return window.appState;
     try {
       const key = typeof STORAGE_KEY !== "undefined" ? STORAGE_KEY : "ARTUR_POS_ERP_STATE_V7";
       const raw = localStorage.getItem(key);
       if (raw) {
-        window.appState = JSON.parse(raw);
-        return window.appState;
+        return JSON.parse(raw);
       }
     } catch (e) {}
     return null;
@@ -516,8 +555,18 @@
   // Normalisasi ID Tenant selalu memakai kode lisensi murni (tanpa prefix TENANT_)
   function getFnbTenantId() {
     const st = getCoreAppState();
-    const rawCode = st?.license?.code || "DEFAULT_TENANT";
-    return String(rawCode).trim().toUpperCase().replace(/^TENANT_/, "");
+    let rawCode = st?.license?.code;
+    if (!rawCode) {
+      try {
+        const key = typeof STORAGE_KEY !== "undefined" ? STORAGE_KEY : "ARTUR_POS_ERP_STATE_V7";
+        const parsed = JSON.parse(localStorage.getItem(key) || "{}");
+        rawCode = parsed?.license?.code;
+      } catch (e) {}
+    }
+    return String(rawCode || "DEFAULT_TENANT")
+      .trim()
+      .toUpperCase()
+      .replace(/^TENANT_/, "");
   }
 
   // Deteksi otomatis perpindahan kode lisensi agar Denah Meja, Open Bill & KDS terisolasi per lisensi
@@ -525,32 +574,8 @@
     const currentTenant = getFnbTenantId();
     if (!currentTenant || currentTenant === "DEFAULT_TENANT") return;
 
-    if (fnbState.activeTenantId && fnbState.activeTenantId !== currentTenant) {
-      fnbState.activeTenantId = currentTenant;
-      fnbState.tables = [];
-      fnbState.openBills = [];
-      fnbState.kdsOrders = [];
-      fnbState.activeBillIdForPos = null;
-      fnbState.splitPartialContext = null;
-      fnbState.selectedTableId = null;
-
-      if (fnbState.realtimeChannel) {
-        const sb = getSupaClient();
-        try { if (sb) sb.removeChannel(fnbState.realtimeChannel); } catch (e) {}
-        fnbState.realtimeChannel = null;
-        fnbState.subscribedTenantId = null;
-      }
-
-      loadFnbLocalCache();
-      ensureCrmLoyaltyStore();
-      setupFnbSupabaseRealtime();
-      pullFnbFromCloud(currentTenant).then(() => {
-        seedDefaultTablesIfEmpty();
-        updateSidebarBadges();
-        rerenderPosScreen();
-      });
-    } else if (!fnbState.activeTenantId) {
-      fnbState.activeTenantId = currentTenant;
+    if (fnbState.activeTenantId !== currentTenant) {
+      window.onArturLicenseChanged(currentTenant);
     }
   }
 
@@ -587,26 +612,34 @@
   // ==========================================================================
   // 2. PENYIMPANAN LOKAL & SINKRONISASI SUPABASE REALTIME
   // ==========================================================================
-  function getFnbStorageKey() {
-    return "ARTUR_FNB_CACHE_" + getFnbTenantId();
+  function getFnbStorageKey(overrideTenant) {
+    const tid = String(overrideTenant || getFnbTenantId())
+      .trim()
+      .toUpperCase()
+      .replace(/^TENANT_/, "");
+    return "ARTUR_FNB_CACHE_" + tid;
   }
 
-  function loadFnbLocalCache() {
+  function loadFnbLocalCache(overrideTenant) {
     try {
-      const raw = localStorage.getItem(getFnbStorageKey());
+      const raw = localStorage.getItem(getFnbStorageKey(overrideTenant));
       if (raw) {
         const parsed = JSON.parse(raw);
         fnbState.tables = Array.isArray(parsed.tables) ? parsed.tables : [];
         fnbState.openBills = Array.isArray(parsed.openBills) ? parsed.openBills : [];
         fnbState.kdsOrders = Array.isArray(parsed.kdsOrders) ? parsed.kdsOrders : [];
+      } else {
+        fnbState.tables = [];
+        fnbState.openBills = [];
+        fnbState.kdsOrders = [];
       }
     } catch (e) {}
   }
 
-  function saveFnbLocalCache() {
+  function saveFnbLocalCache(overrideTenant) {
     try {
       localStorage.setItem(
-        getFnbStorageKey(),
+        getFnbStorageKey(overrideTenant),
         JSON.stringify({
           tables: fnbState.tables,
           openBills: fnbState.openBills,
@@ -618,9 +651,14 @@
     } catch (e) {}
   }
 
-  function seedDefaultTablesIfEmpty() {
+  function seedDefaultTablesIfEmpty(overrideTenant) {
     if (fnbState.tables.length > 0) return;
-    const tenantId = getFnbTenantId();
+    const tenantId = String(overrideTenant || getFnbTenantId())
+      .trim()
+      .toUpperCase()
+      .replace(/^TENANT_/, "");
+    if (!tenantId || tenantId === "DEFAULT_TENANT") return;
+
     const defaults = [
       { number: "M-01", area: "Indoor AC", cap: 2 },
       { number: "M-02", area: "Indoor AC", cap: 4 },
@@ -644,14 +682,19 @@
       updated_at: new Date().toISOString()
     }));
 
-    saveFnbLocalCache();
+    saveFnbLocalCache(tenantId);
     syncTablesToCloud(fnbState.tables);
   }
 
   async function pullFnbFromCloud(overrideTenantId) {
     const sb = getSupaClient();
     if (!sb) return;
-    const rawTenant = String(overrideTenantId || getFnbTenantId()).trim().toUpperCase().replace(/^TENANT_/, "");
+    const rawTenant = String(overrideTenantId || getFnbTenantId())
+      .trim()
+      .toUpperCase()
+      .replace(/^TENANT_/, "");
+    if (!rawTenant || rawTenant === "DEFAULT_TENANT") return;
+
     const tenantCandidates = [rawTenant, "TENANT_" + rawTenant];
 
     try {
@@ -666,18 +709,27 @@
           .limit(60)
       ]);
 
-      if (Array.isArray(tblRes.data) && tblRes.data.length > 0) {
-        const mergedTables = [];
-        tblRes.data.forEach((cloudTbl) => {
-          const normalizedTbl = { ...cloudTbl, tenant_id: rawTenant };
-          const localMatch = fnbState.tables.find(
-            (t) =>
-              t.id === cloudTbl.id ||
-              String(t.table_number || "").trim().toUpperCase() === String(cloudTbl.table_number || "").trim().toUpperCase()
-          );
-          mergedTables.push(localMatch ? { ...localMatch, ...normalizedTbl } : normalizedTbl);
-        });
-        fnbState.tables = mergedTables;
+      // Pastikan lisensi tidak berubah saat request jaringan sedang berlangsung
+      if (getFnbTenantId() !== rawTenant && !overrideTenantId) return;
+
+      if (Array.isArray(tblRes.data)) {
+        if (tblRes.data.length > 0) {
+          const mergedTables = [];
+          tblRes.data.forEach((cloudTbl) => {
+            const normalizedTbl = { ...cloudTbl, tenant_id: rawTenant };
+            const localMatch = fnbState.tables.find(
+              (t) =>
+                t.id === cloudTbl.id ||
+                String(t.table_number || "").trim().toUpperCase() ===
+                  String(cloudTbl.table_number || "").trim().toUpperCase()
+            );
+            mergedTables.push(localMatch ? { ...localMatch, ...normalizedTbl } : normalizedTbl);
+          });
+          fnbState.tables = mergedTables;
+        } else {
+          // Jika di Cloud untuk lisensi baru masih kosong, pastikan tidak ada sisa meja lisensi lama
+          fnbState.tables = fnbState.tables.filter((t) => String(t.tenant_id || "").toUpperCase() === rawTenant);
+        }
       }
 
       if (Array.isArray(billRes.data)) {
@@ -689,7 +741,8 @@
           const matchedTbl = fnbState.tables.find(
             (t) =>
               t.id === normalizedBill.table_id ||
-              String(t.table_number || "").trim().toUpperCase() === String(normalizedBill.table_number || "").trim().toUpperCase()
+              String(t.table_number || "").trim().toUpperCase() ===
+                String(normalizedBill.table_number || "").trim().toUpperCase()
           );
           if (matchedTbl && matchedTbl.status === "KOSONG") {
             matchedTbl.status = "TERISI";
@@ -699,6 +752,7 @@
 
         const nowMs = Date.now();
         const recentLocalOnly = fnbState.openBills.filter((b) => {
+          if (String(b.tenant_id || "").toUpperCase() !== rawTenant) return false;
           if (b.status !== "OPEN" || cloudOpenMap.has(b.id)) return false;
           const ageMs = nowMs - new Date(b.updated_at || b.opened_at || 0).getTime();
           return ageMs < 10000;
@@ -723,6 +777,7 @@
         });
         const nowMs = Date.now();
         const recentLocalKds = fnbState.kdsOrders.filter((k) => {
+          if (String(k.tenant_id || "").toUpperCase() !== rawTenant) return false;
           if (cloudKdsMap.has(k.id)) return false;
           const ageMs = nowMs - new Date(k.created_at || 0).getTime();
           return ageMs < 10000;
@@ -730,7 +785,7 @@
         fnbState.kdsOrders = [...Array.from(cloudKdsMap.values()), ...recentLocalKds];
       }
 
-      saveFnbLocalCache();
+      saveFnbLocalCache(rawTenant);
       const tab = getActiveTabName();
       if (tab === "fnb_tables" || tab === "fnb_kds") {
         rerenderPosScreen();
@@ -951,6 +1006,19 @@
   }
 
   function hookCorePosFunctions() {
+    // Hook langsung ke fungsi pergantian/aktivasi lisensi di index.html agar meja & KDS langsung berganti seketika
+    ["unlockWithNewLicense", "activateLicenseFromSettings", "switchAndSyncLicenseTenant"].forEach((fnName) => {
+      if (typeof window[fnName] === "function" && !window[fnName]._fnbLicenseHooked) {
+        const origFn = window[fnName];
+        window[fnName] = async function () {
+          const res = await origFn.apply(this, arguments);
+          checkFnbTenantChangeAndResync();
+          return res;
+        };
+        window[fnName]._fnbLicenseHooked = true;
+      }
+    });
+
     if (typeof window.renderSidebarMenu === "function" && !window.renderSidebarMenu._fnbHooked) {
       const origRenderSidebar = window.renderSidebarMenu;
       window.renderSidebarMenu = function () {
