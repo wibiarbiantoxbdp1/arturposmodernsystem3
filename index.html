@@ -7363,6 +7363,7 @@ let lastSent = "";
       inAppAiBusy = false;
     };
 
+    <!-- ... existing code ... -->
     window.resetInAppAiChat = function () {
       inAppAiHistory = [];
       const box = document.getElementById("inapp-ai-messages");
@@ -7370,6 +7371,233 @@ let lastSent = "";
         box.innerHTML = `<div class="flex items-start gap-2"><div class="w-7 h-7 rounded-xl bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-[10px] font-black text-cyan-300 shrink-0">AI</div><div class="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl rounded-tl-sm px-3.5 py-2.5 leading-relaxed max-w-[85%]">Percakapan baru dimulai! Silakan tanya panduan kasir atau akuntansi.</div></div>`;
       }
     };
+  </script>
+
+  <!-- ========================================================================= -->
+  <!-- PATCH SINKRONISASI CLOUD REALTIME & ISOLASI DATA PER LISENSI (COPY-PASTE) -->
+  <!-- ========================================================================= -->
+  <script>
+    (function () {
+      let cloudPollTimer = null;
+      let isPullingCloud = false;
+
+      // 1. Reset state lokal secara bersih saat berpindah kode lisensi (agar data Trial tidak bocor)
+      window.resetTenantDataForNewLicense = function (newLicenseObj) {
+        const preservedConfig = {
+          supabaseUrl: appState?.config?.supabaseUrl || DEFAULT_SUPABASE_URL,
+          supabaseKey: appState?.config?.supabaseKey || DEFAULT_SUPABASE_KEY,
+          printerMode: appState?.config?.printerMode || "browser",
+          printerTcpHost: appState?.config?.printerTcpHost || "127.0.0.1",
+          printerTcpPort: appState?.config?.printerTcpPort || "9100",
+          printerBridgeUrl: appState?.config?.printerBridgeUrl || "http://localhost:9101/print",
+          printerComPort: appState?.config?.printerComPort || "COM1",
+          printerBaudRate: appState?.config?.printerBaudRate || "9600",
+          printerBluetoothName: appState?.config?.printerBluetoothName || ""
+        };
+
+        const freshState = JSON.parse(JSON.stringify(SEED_DATA));
+        freshState.license = newLicenseObj;
+        freshState.config = { ...freshState.config, ...preservedConfig };
+        if (newLicenseObj.outletOwner && newLicenseObj.outletOwner !== "Demo / Trial User") {
+          freshState.config.storeName = newLicenseObj.outletOwner;
+        }
+        freshState._lastUpdatedAt = 0;
+        freshState._deviceId = DEVICE_SESSION_ID;
+
+        appState = freshState;
+        cart = [];
+        selectedMemberId = null;
+        selectedSeasonPromoId = null;
+        cartTxDiscountPercent = 0;
+
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+        } catch (e) {}
+      };
+
+      // 2. Terapkan snapshot dari Supabase Cloud ke perangkat lokal
+      window.applyCloudSnapshotToLocal = function (cloudRow, notifyToast = false, forceReplace = false) {
+        if (!cloudRow || !cloudRow.state_json) return false;
+        if (!forceReplace && cloudRow.device_id === DEVICE_SESSION_ID) return false;
+
+        const incoming = normalizeHydratedState(cloudRow.state_json);
+        const cloudTs = Number(incoming._lastUpdatedAt || new Date(cloudRow.updated_at || 0).getTime() || 0);
+        const localTs = Number(appState._lastUpdatedAt || 0);
+
+        if (!forceReplace && cloudTs <= localTs) return false;
+
+        const currentCode = String(appState.license?.code || "").toUpperCase();
+        const incomingCode = String(incoming.license?.code || "").toUpperCase();
+        if (incomingCode && currentCode && incomingCode !== currentCode) return false;
+
+        if (!forceReplace) {
+          incoming.transactions = mergeUniqueById(incoming.transactions, appState.transactions);
+          incoming.journalEntries = mergeUniqueById(incoming.journalEntries, appState.journalEntries);
+          incoming.shifts = mergeUniqueById(incoming.shifts, appState.shifts);
+          incoming.stockInboundLogs = mergeUniqueById(incoming.stockInboundLogs, appState.stockInboundLogs);
+          incoming.expiredLogs = mergeUniqueById(incoming.expiredLogs, appState.expiredLogs);
+          incoming.pettyCashLogs = mergeUniqueById(incoming.pettyCashLogs, appState.pettyCashLogs);
+          incoming.settlementLogs = mergeUniqueById(incoming.settlementLogs, appState.settlementLogs);
+        }
+
+        incoming.config = {
+          ...incoming.config,
+          printerMode: appState.config.printerMode,
+          printerTcpHost: appState.config.printerTcpHost,
+          printerTcpPort: appState.config.printerTcpPort,
+          printerBridgeUrl: appState.config.printerBridgeUrl,
+          printerComPort: appState.config.printerComPort,
+          printerBaudRate: appState.config.printerBaudRate,
+          printerBluetoothName: appState.config.printerBluetoothName
+        };
+
+        incoming.license = { ...appState.license, ...(incoming.license || {}) };
+        incoming._lastUpdatedAt = cloudTs || Date.now();
+        appState = incoming;
+
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+        } catch (e) {}
+
+        updateLicenseUI();
+        updateBusinessModeBadge();
+        updateShiftBadge();
+        renderLoginDemoAccounts();
+        if (currentUser) {
+          const refreshedUser = appState.users.find(u => u.id === currentUser.id) || appState.users[0];
+          if (refreshedUser) currentUser = refreshedUser;
+          const storeEl = document.getElementById("sidebar-store-name");
+          if (storeEl) storeEl.textContent = appState.config.storeName;
+          renderSidebarMenu();
+          renderCurrentModule();
+        }
+        if (notifyToast) {
+          showToast("Data & transaksi tersinkronisasi dari Cloud!", "info");
+        }
+        return true;
+      };
+
+      // 3. Tarik data dari Supabase Cloud
+      window.pullFromCloud = async function (notify = false, forceReplace = false) {
+        if (isPullingCloud) return false;
+        if (!supabaseClient) {
+          const url = (appState?.config?.supabaseUrl || DEFAULT_SUPABASE_URL).trim();
+          const key = (appState?.config?.supabaseKey || DEFAULT_SUPABASE_KEY).trim();
+          if (window.supabase && url && key) {
+            supabaseClient = window.supabase.createClient(url, key);
+          } else {
+            return false;
+          }
+        }
+
+        isPullingCloud = true;
+        const tenantDocId = getTenantDocId();
+        try {
+          const { data, error } = await supabaseClient
+            .from("artur_cloud_state")
+            .select("*")
+            .eq("id", tenantDocId)
+            .maybeSingle();
+
+          if (error) {
+            updateCloudStatusBadge(false, "Cloud Sync Error");
+            return false;
+          }
+
+          updateCloudStatusBadge(true, isWebSocketAllowed() ? "Realtime Sync Aktif" : "Cloud Sync Aktif (Live)");
+
+          if (data && data.state_json) {
+            const updated = window.applyCloudSnapshotToLocal(data, notify, forceReplace);
+            if (!updated && notify) {
+              showToast("Data perangkat sudah sinkron dengan Cloud!", "success");
+            }
+            return true;
+          } else {
+            await pushFullCloudSnapshot(true);
+            return true;
+          }
+        } catch (e) {
+          return false;
+        } finally {
+          isPullingCloud = false;
+        }
+      };
+
+      // 4. Perpindahan lisensi aman (isolasi data + langsung sinkron dengan perangkat lain)
+      window.switchAndSyncLicenseTenant = async function (newLicenseObj) {
+        const prevCode = String(appState?.license?.code || "").trim().toUpperCase();
+        const nextCode = String(newLicenseObj.code || "").trim().toUpperCase();
+
+        if (prevCode !== nextCode) {
+          window.resetTenantDataForNewLicense(newLicenseObj);
+        } else {
+          appState.license = newLicenseObj;
+          appState._lastUpdatedAt = 0;
+          saveStateLocal(false);
+        }
+
+        if (realtimeChannel && supabaseClient) {
+          try { supabaseClient.removeChannel(realtimeChannel); } catch (e) {}
+          realtimeChannel = null;
+          subscribedTenantId = null;
+        }
+
+        await window.pullFromCloud(true, true);
+        setupSupabaseRealtimeSubscription();
+      };
+
+      // 5. Override tombol aktivasi dari layar kunci & menu pengaturan
+      window.unlockWithNewLicense = async function () {
+        const code = document.getElementById("lock-license-input")?.value.trim().toUpperCase();
+        showToast("Memverifikasi status lisensi & menyinkronkan data...", "info");
+        const check = await verifyAndBuildLicenseFromServer(code);
+        if (!check.ok) {
+          showSopErrorModal(check.title, [{
+            rule: check.rule,
+            wrong: check.wrong,
+            correct: check.correct
+          }]);
+          return;
+        }
+        await window.switchAndSyncLicenseTenant(check.license);
+        document.getElementById("license-lock-screen")?.classList.add("hidden");
+        document.getElementById("login-screen")?.classList.remove("hidden");
+        updateLicenseUI();
+        renderLoginDemoAccounts();
+        showToast(`Lisensi ${code} aktif & data outlet tersinkronisasi!`, "success");
+      };
+
+      window.activateLicenseFromSettings = async function () {
+        const code = document.getElementById("settings-new-license")?.value.trim().toUpperCase();
+        showToast("Memverifikasi lisensi & menyinkronkan data Cloud...", "info");
+        const check = await verifyAndBuildLicenseFromServer(code);
+        if (!check.ok) {
+          showSopErrorModal(check.title, [{
+            rule: check.rule,
+            wrong: check.wrong,
+            correct: check.correct
+          }]);
+          return;
+        }
+        await window.switchAndSyncLicenseTenant(check.license);
+        updateLicenseUI();
+        if (currentUser) {
+          const storeEl = document.getElementById("sidebar-store-name");
+          if (storeEl) storeEl.textContent = appState.config.storeName;
+          renderSidebarMenu();
+        }
+        renderCurrentModule();
+        showToast(`Lisensi ${code} (${check.license.status}) aktif & data terpisah dari Trial!`, "success");
+      };
+
+      // 6. Auto-polling 4 detik sebagai jaminan sinkronisasi 2 arah instan antar perangkat
+      if (cloudPollTimer) clearInterval(cloudPollTimer);
+      cloudPollTimer = setInterval(() => {
+        if (supabaseClient && document.visibilityState === "visible") {
+          window.pullFromCloud(false, false);
+        }
+      }, 4000);
+    })();
   </script>
 </body>
 </html>
