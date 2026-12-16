@@ -1054,6 +1054,315 @@
     });
   }
 
+  // ==========================================================================
+  // 3. INJEKSI MENU SIDEBAR, HOOK KASIR UTAMA & KOMPRESI FOTO MENU
+  // ==========================================================================
+  function injectSidebarNavigation() {
+    const nav = document.getElementById("sidebar-nav");
+    if (!nav) return;
+
+    const st = getCoreAppState();
+    const membersCount = (st?.members || []).length;
+    const occupiedTablesCount = fnbState.tables.filter((t) => !t.merged_into_table_id && t.status !== "KOSONG").length;
+    const activeKdsCount = fnbState.kdsOrders.filter((k) => k.status !== "SELESAI").length;
+
+    const customNavItems = [
+      {
+        id: "fnb_tables",
+        label: "Denah Meja & Open Bill",
+        icon: "utensils",
+        badgeId: "badge-fnb-tables",
+        badgeCount: occupiedTablesCount,
+        badgeColor: "bg-amber-500 text-navy-950"
+      },
+      {
+        id: "fnb_kds",
+        label: "Kitchen Display (KDS)",
+        icon: "flame",
+        badgeId: "badge-fnb-kds",
+        badgeCount: activeKdsCount,
+        badgeColor: "bg-rose-600 text-white"
+      },
+      {
+        id: "crm_members",
+        label: "CRM Loyalty & Poin",
+        icon: "award",
+        badgeId: "badge-crm-members",
+        badgeCount: membersCount,
+        badgeColor: "bg-emerald-600 text-white"
+      }
+    ];
+
+    customNavItems.forEach((item) => {
+      if (document.getElementById("nav-btn-" + item.id)) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = "nav-btn-" + item.id;
+      btn.setAttribute("data-fnb-tab", item.id);
+      btn.className =
+        "w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-300 hover:bg-slate-800/80 hover:text-white transition";
+      btn.innerHTML = `
+        <span class="flex items-center gap-2.5 truncate">
+          <i data-lucide="${item.icon}" class="w-4 h-4 shrink-0 text-amber-400"></i>
+          <span class="truncate">${item.label}</span>
+        </span>
+        <span id="${item.badgeId}" class="px-2 py-0.5 rounded-full text-[10px] font-black ${item.badgeColor}">${item.badgeCount}</span>
+      `;
+      btn.onclick = () => navigatePosTab(item.id);
+
+      const posBtn = nav.querySelector('button[onclick*="\'pos\'"]') || nav.firstElementChild;
+      if (posBtn && posBtn.nextSibling) {
+        nav.insertBefore(btn, posBtn.nextSibling);
+      } else {
+        nav.appendChild(btn);
+      }
+    });
+
+    updateSidebarBadges();
+    if (typeof safeIcons === "function") safeIcons();
+  }
+
+  function updateSidebarBadges() {
+    const activeTabNow = getActiveTabName();
+    const occupiedTablesCount = fnbState.tables.filter((t) => !t.merged_into_table_id && t.status !== "KOSONG").length;
+    const activeKdsCount = fnbState.kdsOrders.filter((k) => k.status !== "SELESAI").length;
+    const membersCount = (getCoreAppState()?.members || []).length;
+
+    const tblBadge = document.getElementById("badge-fnb-tables");
+    if (tblBadge) tblBadge.textContent = String(occupiedTablesCount);
+
+    const kdsBadge = document.getElementById("badge-fnb-kds");
+    if (kdsBadge) kdsBadge.textContent = String(activeKdsCount);
+
+    const crmBadge = document.getElementById("badge-crm-members");
+    if (crmBadge) crmBadge.textContent = String(membersCount);
+
+    ["fnb_tables", "fnb_kds", "crm_members"].forEach((tabKey) => {
+      const btn = document.getElementById("nav-btn-" + tabKey);
+      if (!btn) return;
+      if (activeTabNow === tabKey) {
+        btn.className =
+          "w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-extrabold bg-cyanbrand-500 text-navy-950 shadow-md transition";
+      } else {
+        btn.className =
+          "w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-300 hover:bg-slate-800/80 hover:text-white transition";
+      }
+    });
+  }
+
+  function hookCorePosFunctions() {
+    if (typeof window.switchTab === "function" && !window.switchTab._fnbHooked) {
+      const origSwitchTab = window.switchTab;
+      window.switchTab = function (tabId) {
+        if (tabId === "fnb_tables" || tabId === "fnb_kds" || tabId === "crm_members") {
+          try {
+            if (typeof activeTab !== "undefined") activeTab = tabId;
+          } catch (e) {}
+          window.activeTab = tabId;
+
+          const titleEl = document.getElementById("page-title") || document.querySelector("header h2, header h1");
+          if (titleEl) {
+            titleEl.textContent =
+              tabId === "fnb_tables"
+                ? "Denah Meja & Open Bill"
+                : tabId === "fnb_kds"
+                ? "Kitchen Display System (KDS)"
+                : "CRM Loyalty Member & Poin";
+          }
+
+          document.querySelectorAll("#sidebar-nav button").forEach((b) => {
+            if (!b.hasAttribute("data-fnb-tab")) {
+              b.classList.remove("bg-cyanbrand-500", "text-navy-950");
+              b.classList.add("text-slate-300");
+            }
+          });
+          updateSidebarBadges();
+
+          const container = document.getElementById("module-container");
+          if (tabId === "fnb_tables") renderTablesView(container);
+          else if (tabId === "fnb_kds") renderKdsView(container);
+          else if (tabId === "crm_members") renderCrmMembersView(container);
+
+          if (typeof safeIcons === "function") safeIcons();
+          return;
+        }
+
+        const res = origSwitchTab.apply(this, arguments);
+        updateSidebarBadges();
+        setTimeout(() => {
+          if (tabId === "pos") injectPosFnbActionBar();
+          if (tabId === "products") injectMenuSetupButtonsToProducts();
+        }, 60);
+        return res;
+      };
+      window.switchTab._fnbHooked = true;
+    }
+
+    if (typeof window.renderCurrentModule === "function" && !window.renderCurrentModule._fnbHooked) {
+      const origRender = window.renderCurrentModule;
+      window.renderCurrentModule = function () {
+        const cur = getActiveTabName();
+        if (cur === "fnb_tables") {
+          renderTablesView();
+          if (typeof safeIcons === "function") safeIcons();
+          return;
+        }
+        if (cur === "fnb_kds") {
+          renderKdsView();
+          if (typeof safeIcons === "function") safeIcons();
+          return;
+        }
+        if (cur === "crm_members") {
+          renderCrmMembersView();
+          if (typeof safeIcons === "function") safeIcons();
+          return;
+        }
+
+        const res = origRender.apply(this, arguments);
+        setTimeout(() => {
+          if (cur === "pos") injectPosFnbActionBar();
+          if (cur === "products") injectMenuSetupButtonsToProducts();
+        }, 50);
+        return res;
+      };
+      window.renderCurrentModule._fnbHooked = true;
+    }
+
+    if (typeof window.addToCart === "function" && !window.addToCart._fnbHooked) {
+      const origAddToCart = window.addToCart;
+      window.addToCart = function (productId) {
+        const st = getCoreAppState();
+        const prod = (st?.products || []).find((p) => String(p.id) === String(productId));
+        if (prod && Array.isArray(prod.modifiers) && prod.modifiers.length > 0) {
+          openModifierSelectionModal(prod);
+          return;
+        }
+        const res = origAddToCart.apply(this, arguments);
+        if (applyWholesalePricingToCart()) {
+          rerenderPosScreen();
+        }
+        return res;
+      };
+      window.addToCart._fnbHooked = true;
+    }
+
+    if (typeof window.completeCheckout === "function" && !window.completeCheckout._fnbHooked) {
+      const origCheckout = window.completeCheckout;
+      window.completeCheckout = function () {
+        const st = getCoreAppState();
+        const prevTxCount = (st?.transactions || []).length;
+        const paidBillId = fnbState.activeBillIdForPos;
+        const hasSplitCtx = Boolean(fnbState.splitPartialContext);
+
+        const res = origCheckout.apply(this, arguments);
+
+        setTimeout(() => {
+          const updatedSt = getCoreAppState();
+          const newTx = (updatedSt?.transactions || [])[0];
+          if (newTx && (updatedSt?.transactions || []).length > prevTxCount) {
+            const loyaltyResult = processMemberLoyaltyOnCheckout(newTx);
+            postFnbAccountingJournal(newTx);
+
+            if (hasSplitCtx) {
+              finalizePartialSplitBillPayment();
+            } else if (paidBillId) {
+              finalizePaidOpenBill(paidBillId);
+            }
+
+            showWhatsAppReceiptQuickModal(
+              newTx,
+              loyaltyResult.memberObj,
+              loyaltyResult.earnedPts,
+              loyaltyResult.usedPts
+            );
+          }
+        }, 120);
+
+        return res;
+      };
+      window.completeCheckout._fnbHooked = true;
+    }
+  }
+
+  function startPersistentDomWatcher() {
+    const observer = new MutationObserver(() => {
+      const nav = document.getElementById("sidebar-nav");
+      if (nav && !document.getElementById("nav-btn-fnb_tables")) {
+        injectSidebarNavigation();
+      }
+      const tab = getActiveTabName();
+      if (tab === "pos" && !document.getElementById("fnb-pos-cart-bar")) {
+        injectPosFnbActionBar();
+      } else if (tab === "products") {
+        injectMenuSetupButtonsToProducts();
+      }
+    });
+
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  function injectMenuSetupButtonsToProducts() {
+    const container = document.getElementById("module-container");
+    if (!container) return;
+    const st = getCoreAppState();
+    const products = st?.products || [];
+    if (!products.length) return;
+
+    container.querySelectorAll("tr").forEach((row) => {
+      if (row.querySelector(".btn-fnb-menu-setup")) return;
+      const rowText = row.textContent || "";
+      const matchedProd = products.find((p) => p.sku && rowText.includes(p.sku));
+      if (!matchedProd) return;
+
+      const actionCell = row.lastElementChild;
+      if (!actionCell) return;
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className =
+        "btn-fnb-menu-setup ml-1.5 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500 text-amber-700 dark:text-amber-300 hover:text-navy-950 text-[11px] font-extrabold transition";
+      btn.textContent = "📸 Foto & Varian";
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        window.openMenuMediaAndModifierModal(matchedProd.id);
+      };
+      actionCell.appendChild(btn);
+    });
+  }
+
+  function compressMenuImageFile(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const img = new Image();
+        img.onload = () => {
+          const maxDim = 480;
+          let w = img.width;
+          let h = img.height;
+          if (w > maxDim || h > maxDim) {
+            if (w > h) {
+              h = Math.round((h * maxDim) / w);
+              w = maxDim;
+            } else {
+              w = Math.round((w * maxDim) / h);
+              h = maxDim;
+            }
+          }
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, w, h);
+          resolve(canvas.toDataURL("image/jpeg", 0.76));
+        };
+        img.onerror = reject;
+        img.src = ev.target.result;
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  }
+
   window.openMenuMediaAndModifierModal = function (productId) {
     const st = getCoreAppState();
     const prod = (st?.products || []).find((p) => p.id === productId);
@@ -2994,6 +3303,74 @@
     });
 
     root.innerHTML = `
+      <div class="max-w-7xl mx-auto space-y-5">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-900 border border-slate-800 p-4 rounded-2xl">
+          <div>
+            <span class="px-2.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-black uppercase tracking-wider">KITCHEN DISPLAY SYSTEM • ${escapeHtml(
+              stationFilter
+            )}</span>
+            <h1 class="text-xl font-black mt-1">Antrian Pesanan Dapur (${activeOrders.length} Tiket)</h1>
+          </div>
+          <div class="flex items-center gap-2">
+            <button type="button" onclick="playFnbNotificationBell('ORDER')" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold">
+              🔔 Tes Suara Bel
+            </button>
+          </div>
+        </div>
+
+        ${
+          activeOrders.length === 0
+            ? `<div class="bg-slate-900 border border-slate-800 rounded-2xl p-16 text-center text-slate-400">
+                <div class="text-4xl mb-2">✅</div>
+                <p class="text-base font-extrabold text-white">Semua Pesanan Selesai!</p>
+                <p class="text-xs mt-1">Menunggu pesanan baru masuk secara real-time...</p>
+              </div>`
+            : `<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-slate-900 dark:text-white">
+                ${activeOrders.map((ticket) => buildKdsTicketHtml(ticket)).join("")}
+              </div>`
+        }
+      </div>
+    `;
+  }
+
+  // ==========================================================================
+  // 8. HALAMAN SELF-ORDER PELANGGAN VIA QR MEJA (MOBILE CATALOG)
+  // ==========================================================================
+  async function launchCustomerQrOrderScreen(tenantId, tableNumber) {
+    ["login-screen", "license-lock-screen", "main-app"].forEach((id) => {
+      document.getElementById(id)?.classList.add("hidden");
+    });
+
+    const cleanTenant = String(tenantId || "").trim().toUpperCase().replace(/^TENANT_/, "");
+    const sb = getSupaClient();
+    let products = [];
+    let categories = [];
+    let storeName = "ARTUR POS MENU";
+
+    const localSt = getCoreAppState();
+    if (localSt && Array.isArray(localSt.products)) {
+      products = localSt.products;
+      categories = localSt.categories || [];
+      storeName = localSt.config?.storeName || storeName;
+    }
+
+    if (sb && cleanTenant) {
+      try {
+        const { data } = await sb
+          .from("artur_cloud_state")
+          .select("state_json")
+          .in("id", ["TENANT_" + cleanTenant, cleanTenant])
+          .limit(1)
+          .maybeSingle();
+
+        if (data?.state_json) {
+          products = data.state_json.products || products;
+          categories = data.state_json.categories || categories;
+          storeName = data.state_json.config?.storeName || storeName;
+        }
+      } catch (e) {}
+    }
+
     const renderQrProductsGrid = () => {
       const gridContainer = document.getElementById("qr-catalog-grid-wrapper");
       const footerContainer = document.getElementById("qr-checkout-footer-wrapper");
