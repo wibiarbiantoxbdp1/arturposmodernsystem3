@@ -1,58 +1,185 @@
-/**
- * ============================================================================
- * ARTUR POS - F&B ENTERPRISE ADD-ONS MODULE (FULL EDITION - MULTI-TENANT SYNC)
- * Terintegrasi penuh dengan index.html (switchTab, cart, appState, Supabase)
- * Mencakup:
- * 1. Denah Meja (Kosong, Terisi, Minta Bill), Transfer Meja, Merge Table & Split Bill
- * 2. Setup Upload Foto Menu (Auto-Compress), Deskripsi, Varian & Add-On Modifier (BOM)
- * 3. Self-Order QR Meja Bergambar + Tombol Panggil Pelayan / Minta Bill Real-time
- * 4. Kitchen Display System (KDS) Web + Live Timer + Standalone Tablet Mode
- * 5. CRM Loyalty Member & Poin + Isolasi & Sinkronisasi Otomatis per Kode Lisensi
- * ============================================================================
- */
+/* ============================================================================
+ * ARTUR POS — F&B, KDS, QR SELF-ORDER, CRM LOYALTY & HYBRID RETAIL+F&B ADD-ON
+ * File: pos-fnb-addons.js (Lengkap Utuh — Tinggal Timpa / Replace)
+ * ============================================================================ */
 
 (function () {
   "use strict";
 
+  const FNB_CACHE_PREFIX = "ARTUR_FNB_CACHE_V2_";
+  const DEFAULT_SUPA_URL = "https://hzhvldpfzivjkkffzayl.supabase.co";
+  const DEFAULT_SUPA_KEY =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imh6aHZsZHBmeml2amtrZmZ6YXlsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzYzNzM0ODIsImV4cCI6MjA5MTk0OTQ4Mn0.3R0s6s91X7V-9k-3N7lW0p_f2j5k_p9q3m6z8x2w4v0";
+
   const fnbState = {
     initialized: false,
+    activeTenantId: null,
     tables: [],
     openBills: [],
     kdsOrders: [],
-    activeArea: "SEMUA",
-    selectedTableId: null,
     activeBillIdForPos: null,
     splitPartialContext: null,
-    kdsFilterStatus: "ACTIVE",
-    kdsStationFilter: "ALL",
-    qrCart: [],
-    qrActiveCategory: "SEMUA",
-    qrSearchQuery: "",
+    selectedTableId: null,
     selectedMemberId: null,
     redeemPointsUsed: 0,
     realtimeChannel: null,
     subscribedTenantId: null,
-    activeTenantId: null,
     kdsTimerInterval: null,
-    notifiedAlertKeys: new Set(),
-    unlockedAudioCtx: null
+    pollingInterval: null,
+    audioCtx: null,
+    audioUnlocked: false,
+    alertedCallTableIds: new Set(),
+    alertedQrOrderIds: new Set(),
+    activeBannerAlert: null
   };
 
-  // Ekspos fungsi global agar index.html atau hook lisensi bisa memicu reset instan
-  window.onArturLicenseChanged = function (explicitCode) {
-    const nextCode = String(explicitCode || getFnbTenantId() || "")
-      .trim()
-      .toUpperCase()
-      .replace(/^TENANT_/, "");
-    if (!nextCode || nextCode === "DEFAULT_TENANT") return;
+  // ==========================================================================
+  // 1. HELPER AKSES CORE STATE & TENANT ISOLATION
+  // ==========================================================================
+  function getCoreAppState() {
+    try {
+      if (typeof appState !== "undefined" && appState) return appState;
+    } catch (e) {}
+    if (window.appState) return window.appState;
+    try {
+      const raw = localStorage.getItem("ARTUR_POS_ENTERPRISE_V3");
+      if (raw) return JSON.parse(raw);
+    } catch (e) {}
+    return null;
+  }
 
-    fnbState.activeTenantId = nextCode;
+  function getSupaClient() {
+    try {
+      if (typeof supabaseClient !== "undefined" && supabaseClient) return supabaseClient;
+    } catch (e) {}
+    if (window.supabaseClient) return window.supabaseClient;
+    if (window.supabase && typeof window.supabase.createClient === "function") {
+      const st = getCoreAppState();
+      const url = (st?.config?.supabaseUrl || DEFAULT_SUPA_URL).trim();
+      const key = (st?.config?.supabaseKey || DEFAULT_SUPA_KEY).trim();
+      if (url && key) {
+        window.supabaseClient = window.supabase.createClient(url, key);
+        return window.supabaseClient;
+      }
+    }
+    return null;
+  }
+
+  function getFnbTenantId() {
+    const st = getCoreAppState();
+    const rawCode = st?.license?.code || "DEFAULT_TENANT";
+    return String(rawCode).trim().toUpperCase().replace(/^TENANT_/, "");
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function formatRupiah(num) {
+    return "Rp " + Math.round(Number(num || 0)).toLocaleString("id-ID");
+  }
+
+  function getActiveTabName() {
+    try {
+      if (typeof currentTab !== "undefined" && currentTab) return currentTab;
+    } catch (e) {}
+    if (window.currentTab) return window.currentTab;
+    return "pos";
+  }
+
+  function persistCoreStateToCloud() {
+    try {
+      if (typeof saveState === "function") {
+        saveState();
+        return;
+      }
+    } catch (e) {}
+    try {
+      const st = getCoreAppState();
+      if (st) {
+        st._lastUpdatedAt = Date.now();
+        localStorage.setItem("ARTUR_POS_ENTERPRISE_V3", JSON.stringify(st));
+      }
+      if (typeof pushFullCloudSnapshot === "function") {
+        pushFullCloudSnapshot(false);
+      }
+    } catch (e) {}
+  }
+
+  function rerenderPosScreen() {
+    try {
+      const tab = getActiveTabName();
+      if (tab === "fnb_tables") {
+        renderFnbTablesView();
+        return;
+      }
+      if (tab === "fnb_kds") {
+        renderFnbKdsView();
+        return;
+      }
+      if (tab === "crm_members") {
+        renderCrmMembersView();
+        return;
+      }
+      if (typeof renderCurrentModule === "function") {
+        renderCurrentModule();
+      }
+    } catch (e) {}
+  }
+
+  // ==========================================================================
+  // 2. LIFECYCLE PERGANTIAN LISENSI & CACHE LOKAL PER TENANT
+  // ==========================================================================
+  function loadFnbLocalCache() {
+    const tenant = getFnbTenantId();
+    try {
+      const raw = localStorage.getItem(FNB_CACHE_PREFIX + tenant);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        fnbState.tables = Array.isArray(parsed.tables) ? parsed.tables : [];
+        fnbState.openBills = Array.isArray(parsed.openBills) ? parsed.openBills : [];
+        fnbState.kdsOrders = Array.isArray(parsed.kdsOrders) ? parsed.kdsOrders : [];
+      } else {
+        fnbState.tables = [];
+        fnbState.openBills = [];
+        fnbState.kdsOrders = [];
+      }
+    } catch (e) {
+      fnbState.tables = [];
+      fnbState.openBills = [];
+      fnbState.kdsOrders = [];
+    }
+  }
+
+  function saveFnbLocalCache() {
+    const tenant = getFnbTenantId();
+    try {
+      localStorage.setItem(
+        FNB_CACHE_PREFIX + tenant,
+        JSON.stringify({
+          tables: fnbState.tables,
+          openBills: fnbState.openBills,
+          kdsOrders: fnbState.kdsOrders
+        })
+      );
+    } catch (e) {}
+  }
+
+  function resetFnbMemoryForNewTenant(newTenant) {
+    fnbState.activeTenantId = newTenant;
     fnbState.tables = [];
     fnbState.openBills = [];
     fnbState.kdsOrders = [];
     fnbState.activeBillIdForPos = null;
     fnbState.splitPartialContext = null;
     fnbState.selectedTableId = null;
+    fnbState.alertedCallTableIds.clear();
+    fnbState.alertedQrOrderIds.clear();
 
     if (fnbState.realtimeChannel) {
       const sb = getSupaClient();
@@ -63,124 +190,196 @@
       fnbState.subscribedTenantId = null;
     }
 
-    loadFnbLocalCache(nextCode);
+    loadFnbLocalCache();
     ensureFnbAccountingCoa();
     ensureCrmLoyaltyStore();
-    setupFnbSupabaseRealtime(nextCode);
-    pullFnbFromCloud(nextCode).then(() => {
-      seedDefaultTablesIfEmpty(nextCode);
+    syncHybridModeWithLicense();
+    setupFnbSupabaseRealtime();
+
+    pullFnbFromCloud(newTenant).then(() => {
+      seedDefaultTablesIfEmpty();
       updateSidebarBadges();
       rerenderPosScreen();
     });
+  }
+
+  function checkFnbTenantChangeAndResync() {
+    const currentTenant = getFnbTenantId();
+    if (!currentTenant || currentTenant === "DEFAULT_TENANT") return;
+
+    if (fnbState.activeTenantId && fnbState.activeTenantId !== currentTenant) {
+      resetFnbMemoryForNewTenant(currentTenant);
+    } else if (!fnbState.activeTenantId) {
+      fnbState.activeTenantId = currentTenant;
+    }
+  }
+
+  window.onArturLicenseChanged = function (explicitCode) {
+    const code = String(explicitCode || getFnbTenantId()).trim().toUpperCase().replace(/^TENANT_/, "");
+    if (code) {
+      resetFnbMemoryForNewTenant(code);
+    }
   };
 
   // ==========================================================================
-  // 1. INISIALISASI & DETEKSI MODE (KASIR / KDS TABLET / QR PELANGGAN)
+  // 2A. KONTROL LISENSI HYBRID (ARTUR-HYB-...) & DETEKSI DIVISI ITEM
   // ==========================================================================
-  function initArturFnbModule() {
-    if (fnbState.initialized) return;
+  function isHybridLicenseEligible() {
+    const st = getCoreAppState();
+    const code = String(st?.license?.code || "").trim().toUpperCase();
+    const plan = String(st?.license?.planType || st?.license?.plan || "").trim().toUpperCase();
+    if (!code) return false;
+    return (
+      code.startsWith("ARTUR-HYB") ||
+      code.startsWith("HYB-") ||
+      code.startsWith("ARTUR-TRIAL") ||
+      code.includes("TRIAL") ||
+      plan === "HYBRID" ||
+      plan === "ENTERPRISE"
+    );
+  }
 
-    const params = new URLSearchParams(window.location.search);
-    const kdsTenant = params.get("kds_tenant");
-    const kdsStation = (params.get("station") || "ALL").toUpperCase();
-    const orderTenant = params.get("order_tenant") || (params.get("mode") === "qr" ? params.get("tenant") : null);
-    const tableParam = params.get("table");
+  function getActiveBusinessMode() {
+    const st = getCoreAppState();
+    const mode = String(st?.config?.businessMode || st?.businessMode || "RETAIL").toUpperCase();
+    if (mode === "HYBRID" && !isHybridLicenseEligible()) {
+      return "RETAIL";
+    }
+    return mode;
+  }
 
-    // Mode 1: Layar Tablet Dapur / Bar Mandiri
-    if (kdsTenant) {
-      fnbState.initialized = true;
-      fnbState.kdsStationFilter = kdsStation;
-      launchStandaloneKdsScreen(kdsTenant, kdsStation);
+  function syncHybridModeWithLicense() {
+    const st = getCoreAppState();
+    if (!st) return;
+    if (!st.config) st.config = {};
+    const code = String(st?.license?.code || "").trim().toUpperCase();
+    if (code.startsWith("ARTUR-HYB") || code.startsWith("HYB-")) {
+      st.config.businessMode = "HYBRID";
+      st.businessMode = "HYBRID";
+      persistCoreStateToCloud();
+    } else if (st.config.businessMode === "HYBRID" && !isHybridLicenseEligible()) {
+      st.config.businessMode = "RETAIL";
+      st.businessMode = "RETAIL";
+      persistCoreStateToCloud();
+    }
+    injectHybridModeHeaderControl();
+  }
+
+  function resolveProductDivision(productOrItem) {
+    if (!productOrItem) return "RETAIL";
+    const st = getCoreAppState();
+    const prod = (st?.products || []).find(
+      (p) => String(p.id) === String(productOrItem.productId || productOrItem.id)
+    );
+    const explicitDiv = String(productOrItem.itemDivision || prod?.itemDivision || "").toUpperCase();
+    if (explicitDiv === "FNB" || explicitDiv === "RETAIL") return explicitDiv;
+
+    const hasBom = Array.isArray(prod?.bom) && prod.bom.length > 0;
+    const hasMods = Array.isArray(prod?.modifiers) && prod.modifiers.length > 0;
+    const skuPrefix = String(prod?.sku || productOrItem.sku || "").toUpperCase();
+    if (hasBom || hasMods || skuPrefix.startsWith("BEV-") || skuPrefix.startsWith("FOD-")) {
+      return "FNB";
+    }
+    return getActiveBusinessMode() === "FNB" ? "FNB" : "RETAIL";
+  }
+
+  window.setArturBusinessMode = function (targetMode) {
+    const mode = String(targetMode || "RETAIL").toUpperCase();
+    const st = getCoreAppState();
+    if (!st) return;
+
+    if (mode === "HYBRID" && !isHybridLicenseEligible()) {
+      if (typeof openModal === "function") {
+        openModal(
+          `
+          <div class="p-6 space-y-4 text-xs">
+            <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div class="flex items-center gap-2.5">
+                <span class="w-9 h-9 rounded-xl bg-amber-500/20 text-amber-500 flex items-center justify-center text-lg">👑</span>
+                <div>
+                  <h3 class="text-base font-black">Paket Lisensi Hybrid Retail &amp; F&amp;B</h3>
+                  <p class="text-[11px] text-slate-400">Fitur Enterprise (Konsep Minimarket + Coffee Corner)</p>
+                </div>
+              </div>
+              <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
+            </div>
+            <div class="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2 text-slate-700 dark:text-slate-200 leading-relaxed">
+              <p>Lisensi Anda saat ini (<b class="font-mono">${escapeHtml(st?.license?.code || "-")}</b>) terdaftar pada <b>Paket Standard</b>.</p>
+              <p>Mode <b>Hybrid (Ritel + F&amp;B Corner)</b> menggabungkan kasir ritel &amp; olahan kopi/makanan dalam <b>1 struk</b>, memisahkan tiket KDS otomatis hanya untuk menu olahan, serta memisahkan Jurnal Pendapatan &amp; HPP divisi Ritel vs F&amp;B.</p>
+            </div>
+            <div class="flex justify-end gap-2 pt-2">
+              <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold">Mengerti</button>
+            </div>
+          </div>
+        `,
+          "max-w-md"
+        );
+      }
       return;
     }
 
-    // Mode 2: Halaman Self-Order Pelanggan via QR Meja
-    if (orderTenant && tableParam) {
-      fnbState.initialized = true;
-      ensureStandaloneModalFallback();
-      launchCustomerQrOrderScreen(orderTenant, tableParam);
-      return;
+    if (!st.config) st.config = {};
+    st.config.businessMode = mode;
+    st.businessMode = mode;
+    persistCoreStateToCloud();
+    injectHybridModeHeaderControl();
+    rerenderPosScreen();
+    if (typeof showToast === "function") {
+      const label =
+        mode === "HYBRID"
+          ? "HYBRID (Ritel + F&B Corner)"
+          : mode === "FNB"
+          ? "F&B / Resto & Cafe"
+          : "RITEL / Toko";
+      showToast(`Mode Bisnis beralih ke: ${label}`, "success");
     }
+  };
 
-    // Mode 3: Aplikasi Kasir Utama
-    const bootTimer = setInterval(() => {
-      const coreState = getCoreAppState();
-      if (coreState && document.getElementById("sidebar-nav")) {
-        clearInterval(bootTimer);
-        fnbState.initialized = true;
-        fnbState.activeTenantId = getFnbTenantId();
+  function injectHybridModeHeaderControl() {
+    const header = document.querySelector("header");
+    if (!header) return;
 
-        loadFnbLocalCache();
-        ensureFnbAccountingCoa();
-        ensureCrmLoyaltyStore();
-        setupAudioAutoUnlock();
-        injectSidebarNavigation();
-        hookCorePosFunctions();
-        startPersistentDomWatcher();
-        setupFnbSupabaseRealtime();
-        pullFnbFromCloud().then(() => {
-          seedDefaultTablesIfEmpty();
-        });
-        startKdsLiveTimer();
-        startFnbBackgroundPolling();
+    const currentMode = getActiveBusinessMode();
+    const isHybridEligible = isHybridLicenseEligible();
 
-        if (getActiveTabName() === "pos") {
-          injectPosFnbActionBar();
-        } else if (getActiveTabName() === "products") {
-          injectMenuSetupButtonsToProducts();
-        }
+    let switcher = document.getElementById("artur-hybrid-mode-switcher");
+    if (!switcher) {
+      switcher = document.createElement("div");
+      switcher.id = "artur-hybrid-mode-switcher";
+      switcher.className =
+        "hidden lg:flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700 text-[11px] font-extrabold";
+
+      const rightControls =
+        header.querySelector(".flex.items-center.gap-2, .flex.items-center.gap-3") || header.lastElementChild;
+      if (rightControls && rightControls.parentNode === header) {
+        header.insertBefore(switcher, rightControls);
+      } else {
+        header.appendChild(switcher);
       }
-    }, 250);
-  }
-
-  function ensureStandaloneModalFallback() {
-    if (!document.getElementById("modal-backdrop")) {
-      const bd = document.createElement("div");
-      bd.id = "modal-backdrop";
-      bd.className = "fixed inset-0 z-50 hidden bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5 overflow-y-auto";
-      bd.innerHTML = `<div id="modal-box" class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden my-auto"></div>`;
-      document.body.appendChild(bd);
     }
-    if (typeof window.openModal !== "function") {
-      window.openModal = function (htmlContent, maxWidthClass = "max-w-lg") {
-        const backdrop = document.getElementById("modal-backdrop");
-        const box = document.getElementById("modal-box");
-        if (!backdrop || !box) return;
-        box.className = `bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl w-full ${maxWidthClass} overflow-hidden my-auto`;
-        box.innerHTML = htmlContent;
-        backdrop.classList.remove("hidden");
-      };
-    }
-    if (typeof window.closeModal !== "function") {
-      window.closeModal = function () {
-        const backdrop = document.getElementById("modal-backdrop");
-        if (backdrop) backdrop.classList.add("hidden");
-      };
-    }
-  }
 
-  function startFnbBackgroundPolling() {
-    setInterval(() => {
-      checkFnbTenantChangeAndResync();
-      pullFnbFromCloud();
+    const modes = [
+      { id: "RETAIL", label: "🛒 Ritel" },
+      { id: "FNB", label: "🍽️ F&B" },
+      { id: "HYBRID", label: isHybridEligible ? "⚡ Hybrid Ritel+F&B" : "🔒 Hybrid" }
+    ];
 
-      const badgeCrm = document.getElementById("badge-crm-members");
-      if (badgeCrm) {
-        badgeCrm.textContent = String((getCoreAppState()?.members || []).length);
-      }
-
-      if (getActiveTabName() === "crm_members" && !document.querySelector("#modal-backdrop:not(.hidden)")) {
-        const tbody = document.querySelector("#module-container table tbody");
-        const membersCount = (getCoreAppState()?.members || []).length;
-        if (tbody && tbody.children.length !== membersCount) {
-          renderCrmMembersView();
-        }
-      }
-    }, 4000);
+    switcher.innerHTML = modes
+      .map((m) => {
+        const active = currentMode === m.id;
+        return `<button type="button" onclick="window.setArturBusinessMode('${m.id}')" class="px-2.5 py-1 rounded-lg transition cursor-pointer ${
+          active
+            ? m.id === "HYBRID"
+              ? "bg-gradient-to-r from-amber-500 to-orange-500 text-navy-950 shadow-xs"
+              : "bg-navy-900 text-cyanbrand-400 shadow-xs"
+            : "text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+        }">${m.label}</button>`;
+      })
+      .join("");
   }
 
   // ==========================================================================
-  // 2B. ENGINE JURNAL AKUNTANSI STANDAR F&B & RITEL
+  // 2B. ENGINE JURNAL AKUNTANSI STANDAR HYBRID (RITEL & F&B TERPISAH)
   // ==========================================================================
   function ensureFnbAccountingCoa() {
     const st = getCoreAppState();
@@ -191,13 +390,16 @@
     const requiredAccounts = [
       { code: "1101", name: "Kas Kasir / Laci Tunai", type: "ASSET", normalBalance: "DEBIT" },
       { code: "1102", name: "Bank / Piutang QRIS & EDC", type: "ASSET", normalBalance: "DEBIT" },
-      { code: "1301", name: "Persediaan Barang Dagang & Bahan Baku", type: "ASSET", normalBalance: "DEBIT" },
-      { code: "2101", name: "Utang Pajak Restoran (PB1 / PPN)", type: "LIABILITY", normalBalance: "CREDIT" },
+      { code: "1301", name: "Persediaan Barang Dagang (Ritel)", type: "ASSET", normalBalance: "DEBIT" },
+      { code: "1302", name: "Persediaan Bahan Baku & Kemasan (F&B)", type: "ASSET", normalBalance: "DEBIT" },
+      { code: "2101", name: "Utang Pajak Restoran & PPN (PB1 / PPN)", type: "LIABILITY", normalBalance: "CREDIT" },
       { code: "2102", name: "Utang Service Charge Karyawan", type: "LIABILITY", normalBalance: "CREDIT" },
       { code: "2105", name: "Utang Poin Loyalty Member", type: "LIABILITY", normalBalance: "CREDIT" },
-      { code: "4101", name: "Pendapatan Penjualan F&B / Ritel", type: "REVENUE", normalBalance: "CREDIT" },
-      { code: "4102", name: "Potongan & Diskon Penjualan", type: "REVENUE", normalBalance: "DEBIT" },
-      { code: "5101", name: "Harga Pokok Penjualan (HPP / COGS)", type: "EXPENSE", normalBalance: "DEBIT" },
+      { code: "4101", name: "Pendapatan Penjualan Ritel", type: "REVENUE", normalBalance: "CREDIT" },
+      { code: "4102", name: "Pendapatan Penjualan F&B / Cafe", type: "REVENUE", normalBalance: "CREDIT" },
+      { code: "4109", name: "Potongan & Diskon Penjualan", type: "REVENUE", normalBalance: "DEBIT" },
+      { code: "5101", name: "Harga Pokok Penjualan (HPP) - Ritel", type: "EXPENSE", normalBalance: "DEBIT" },
+      { code: "5102", name: "Harga Pokok Penjualan (HPP) - F&B", type: "EXPENSE", normalBalance: "DEBIT" },
       { code: "5205", name: "Beban Food Waste, Spoilage & Void Dapur", type: "EXPENSE", normalBalance: "DEBIT" }
     ];
 
@@ -227,7 +429,7 @@
     const st = getCoreAppState();
     if (!tx || !st || !Array.isArray(st.journals)) return;
 
-    const journalRef = "JRN-FNB-" + (tx.id || Date.now());
+    const journalRef = "JRN-HYB-" + (tx.id || Date.now());
     if (st.journals.some((j) => j.ref === journalRef || j.txId === tx.id)) return;
 
     const grandTotal = Number(tx.total || tx.grandTotal || 0);
@@ -236,9 +438,35 @@
     const discountAmount = Number(tx.discount || tx.discountAmount || 0);
     const netSales = Math.max(0, grandTotal - taxAmount - serviceAmount);
 
-    const totalCogs = (tx.items || []).reduce((sum, it) => {
-      return sum + Number(it.cost || 0) * Number(it.qty || 1);
-    }, 0);
+    let retailGrossSales = 0;
+    let fnbGrossSales = 0;
+    let retailCogs = 0;
+    let fnbCogs = 0;
+
+    (tx.items || []).forEach((it) => {
+      const div = resolveProductDivision(it);
+      const lineGross = Number(it.price || 0) * Number(it.qty || 1);
+      const lineCost = Number(it.cost || 0) * Number(it.qty || 1);
+      if (div === "FNB") {
+        fnbGrossSales += lineGross;
+        fnbCogs += lineCost;
+      } else {
+        retailGrossSales += lineGross;
+        retailCogs += lineCost;
+      }
+    });
+
+    const totalGrossItems = retailGrossSales + fnbGrossSales;
+    const totalTargetRevenue = netSales + discountAmount;
+
+    let retailCreditRev = 0;
+    let fnbCreditRev = 0;
+    if (totalGrossItems > 0) {
+      retailCreditRev = Math.round((retailGrossSales / totalGrossItems) * totalTargetRevenue);
+      fnbCreditRev = Math.max(0, totalTargetRevenue - retailCreditRev);
+    } else {
+      retailCreditRev = totalTargetRevenue;
+    }
 
     const payMethod = String(tx.paymentMethod || "CASH").toUpperCase();
     const isCash = payMethod.includes("TUNAI") || payMethod === "CASH";
@@ -252,29 +480,38 @@
       entries.push({ accountCode: debitAssetCode, accountName: debitAssetName, debit: grandTotal, credit: 0 });
     }
     if (discountAmount > 0) {
-      entries.push({ accountCode: "4102", accountName: "Potongan & Diskon Penjualan", debit: discountAmount, credit: 0 });
+      entries.push({ accountCode: "4109", accountName: "Potongan & Diskon Penjualan", debit: discountAmount, credit: 0 });
     }
-    if (netSales + discountAmount > 0) {
-      entries.push({ accountCode: "4101", accountName: "Pendapatan Penjualan F&B / Ritel", debit: 0, credit: netSales + discountAmount });
+    if (retailCreditRev > 0) {
+      entries.push({ accountCode: "4101", accountName: "Pendapatan Penjualan Ritel", debit: 0, credit: retailCreditRev });
+    }
+    if (fnbCreditRev > 0) {
+      entries.push({ accountCode: "4102", accountName: "Pendapatan Penjualan F&B / Cafe", debit: 0, credit: fnbCreditRev });
     }
     if (taxAmount > 0) {
-      entries.push({ accountCode: "2101", accountName: "Utang Pajak Restoran (PB1 / PPN)", debit: 0, credit: taxAmount });
+      entries.push({ accountCode: "2101", accountName: "Utang Pajak Restoran & PPN (PB1 / PPN)", debit: 0, credit: taxAmount });
     }
     if (serviceAmount > 0) {
       entries.push({ accountCode: "2102", accountName: "Utang Service Charge Karyawan", debit: 0, credit: serviceAmount });
     }
-    if (totalCogs > 0) {
-      entries.push({ accountCode: "5101", accountName: "Harga Pokok Penjualan (HPP / COGS)", debit: totalCogs, credit: 0 });
-      entries.push({ accountCode: "1301", accountName: "Persediaan Barang Dagang & Bahan Baku", debit: 0, credit: totalCogs });
+    if (retailCogs > 0) {
+      entries.push({ accountCode: "5101", accountName: "Harga Pokok Penjualan (HPP) - Ritel", debit: retailCogs, credit: 0 });
+      entries.push({ accountCode: "1301", accountName: "Persediaan Barang Dagang (Ritel)", debit: 0, credit: retailCogs });
+    }
+    if (fnbCogs > 0) {
+      entries.push({ accountCode: "5102", accountName: "Harga Pokok Penjualan (HPP) - F&B", debit: fnbCogs, credit: 0 });
+      entries.push({ accountCode: "1302", accountName: "Persediaan Bahan Baku & Kemasan (F&B)", debit: 0, credit: fnbCogs });
     }
 
     if (entries.length >= 2) {
+      const modeTag =
+        retailCreditRev > 0 && fnbCreditRev > 0 ? "Hybrid Ritel+F&B" : fnbCreditRev > 0 ? "Divisi F&B" : "Divisi Ritel";
       st.journals.unshift({
         id: journalRef,
         ref: journalRef,
         txId: tx.id,
         date: tx.date || new Date().toISOString(),
-        description: `Penjualan ${tx.invoice || tx.id} (${tx.customerName || "Tamu"}) - Auto Jurnal F&B`,
+        description: `Penjualan ${tx.invoice || tx.id} (${tx.customerName || "Tamu"}) - ${modeTag}`,
         entries: entries
       });
       persistCoreStateToCloud();
@@ -282,472 +519,167 @@
   }
 
   // ==========================================================================
-  // 2C. ENGINE CRM LOYALTY MEMBER, HARGA GROSIR BERTINGKAT & STRUK WHATSAPP
+  // 3. SISTEM NOTIFIKASI SUARA LONCENG & BANNER ALERT VISUAL (CALL & QR ORDER)
   // ==========================================================================
-  function ensureCrmLoyaltyStore() {
-    const st = getCoreAppState();
-    if (!st) return;
-    if (!Array.isArray(st.members)) {
-      st.members = [];
-    }
-    if (!st.loyaltyConfig) {
-      st.loyaltyConfig = {
-        earnRateRp: 10000,
-        pointValueRp: 500
-      };
-    }
-  }
-
-  function normalizeWaPhone(rawPhone) {
-    let digits = String(rawPhone || "").replace(/\D/g, "");
-    if (!digits) return "";
-    if (digits.startsWith("0")) {
-      digits = "62" + digits.slice(1);
-    } else if (digits.startsWith("8")) {
-      digits = "62" + digits;
-    }
-    return digits;
-  }
-
-  function getWholesaleUnitPrice(product, qty) {
-    if (!product) return 0;
-    const basePrice = Number(product.price) || 0;
-    const tiers = Array.isArray(product.wholesaleTiers) ? product.wholesaleTiers : [];
-    if (!tiers.length) return basePrice;
-
-    const sorted = [...tiers].sort((a, b) => Number(b.minQty || 0) - Number(a.minQty || 0));
-    const matched = sorted.find((t) => Number(qty) >= Number(t.minQty || 1));
-    return matched ? Number(matched.unitPrice) : basePrice;
-  }
-
-  function applyWholesalePricingToCart() {
-    const st = getCoreAppState();
-    const activeCart = getCoreCart();
-    if (!st || !Array.isArray(st.products) || !Array.isArray(activeCart)) return false;
-
-    let changed = false;
-    const qtyByProduct = {};
-
-    activeCart.forEach((item) => {
-      const pid = item.productId || item.id;
-      qtyByProduct[pid] = (qtyByProduct[pid] || 0) + Number(item.qty || 1);
-    });
-
-    activeCart.forEach((item) => {
-      const pid = item.productId || item.id;
-      const prod = st.products.find((p) => p.id === pid);
-      if (!prod || !Array.isArray(prod.wholesaleTiers) || !prod.wholesaleTiers.length) return;
-
-      const totalQtyForProd = qtyByProduct[pid] || Number(item.qty || 1);
-      const extraModPrice = Array.isArray(item.selectedModifiers)
-        ? item.selectedModifiers.reduce((s, m) => s + Number(m.extraPrice || 0), 0)
-        : 0;
-
-      const targetUnitPrice = getWholesaleUnitPrice(prod, totalQtyForProd) + extraModPrice;
-      if (Number(item.price) !== targetUnitPrice) {
-        item.price = targetUnitPrice;
-        item.isWholesaleApplied = targetUnitPrice < Number(prod.price) + extraModPrice;
-        changed = true;
-      }
-    });
-
-    return changed;
-  }
-
-  function buildWhatsAppReceiptUrl(tx, memberObj, earnedPts, usedPts) {
-    const st = getCoreAppState();
-    const storeName = st?.config?.storeName || "ARTUR POS";
-    const storeAddress = st?.config?.storeAddress || "";
-    const phone = normalizeWaPhone(tx.customerPhone || memberObj?.phone || "");
-
-    const itemsLines = (tx.items || [])
-      .map((it) => {
-        const lineTotal = Number(it.price || 0) * Number(it.qty || 1);
-        return `• ${it.name} (${it.qty}x @ ${Number(it.price || 0).toLocaleString("id-ID")}) = *Rp ${lineTotal.toLocaleString("id-ID")}*`;
-      })
-      .join("\n");
-
-    const lines = [
-      `*STRUK DIGITAL — ${storeName.toUpperCase()}*`,
-      storeAddress ? `_${storeAddress}_` : "",
-      `--------------------------------`,
-      `No. Nota : *${tx.invoice || tx.id}*`,
-      `Tanggal  : ${new Date(tx.date || Date.now()).toLocaleString("id-ID")}`,
-      `Pelanggan: ${tx.customerName || memberObj?.name || "Tamu"}`,
-      `Metode   : ${tx.paymentMethod || "TUNAI"}`,
-      `--------------------------------`,
-      itemsLines,
-      `--------------------------------`,
-      Number(tx.discount || 0) > 0 ? `Diskon / Poin : -Rp ${Number(tx.discount).toLocaleString("id-ID")}` : "",
-      Number(tx.service || 0) > 0 ? `Service       : Rp ${Number(tx.service).toLocaleString("id-ID")}` : "",
-      Number(tx.tax || 0) > 0 ? `Pajak         : Rp ${Number(tx.tax).toLocaleString("id-ID")}` : "",
-      `*TOTAL BAYAR  : Rp ${Number(tx.total || 0).toLocaleString("id-ID")}*`,
-      memberObj
-        ? `\n🎁 *Info Loyalty Member (${memberObj.name}):*\nPoin Dipakai: -${usedPts} pts | Poin Didapat: +${earnedPts} pts\nSaldo Poin Saat Ini: *${memberObj.points} Poin*`
-        : "",
-      `\nTerima kasih telah berbelanja! 🙏`
-    ].filter(Boolean);
-
-    const textEncoded = encodeURIComponent(lines.join("\n"));
-    return phone ? `https://wa.me/${phone}?text=${textEncoded}` : `https://wa.me/?text=${textEncoded}`;
-  }
-
-  function showWhatsAppReceiptQuickModal(tx, memberObj, earnedPts, usedPts) {
-    const waUrl = buildWhatsAppReceiptUrl(tx, memberObj, earnedPts, usedPts);
-    const defaultPhone = tx.customerPhone || memberObj?.phone || "";
-
-    openModal(
-      `
-      <div class="p-6 space-y-4 text-xs">
-        <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
-          <div class="flex items-center gap-2.5">
-            <div class="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-500 flex items-center justify-center text-lg font-black">💬</div>
-            <div>
-              <h3 class="text-base font-extrabold">Transaksi Berhasil! Kirim Struk WhatsApp</h3>
-              <p class="text-[11px] text-slate-400">Nota ${escapeHtml(tx.invoice || tx.id)} • Total ${formatRp(tx.total || 0)}</p>
-            </div>
-          </div>
-          <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
-        </div>
-
-        ${
-          memberObj
-            ? `<div class="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between">
-                <div>
-                  <div class="font-extrabold text-amber-700 dark:text-amber-300">Member: ${escapeHtml(memberObj.name)} (${escapeHtml(memberObj.tier || "MEMBER")})</div>
-                  <div class="text-[11px] text-slate-500">Poin didapat: <b>+${earnedPts}</b> • Dipakai: <b>-${usedPts}</b></div>
-                </div>
-                <div class="text-right">
-                  <span class="text-[10px] text-slate-400 block">Saldo Poin</span>
-                  <span class="text-sm font-black text-amber-500">${memberObj.points} Pts</span>
-                </div>
-              </div>`
-            : ""
+  function setupAudioAutoUnlock() {
+    const unlock = () => {
+      try {
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextClass) return;
+        if (!fnbState.audioCtx) {
+          fnbState.audioCtx = new AudioContextClass();
         }
+        if (fnbState.audioCtx.state === "suspended") {
+          fnbState.audioCtx.resume();
+        }
+        fnbState.audioUnlocked = true;
+      } catch (e) {}
+    };
+    window.addEventListener("click", unlock, { once: false, passive: true });
+    window.addEventListener("touchstart", unlock, { once: false, passive: true });
+  }
 
-        <div class="space-y-2">
-          <label class="block font-bold">Nomor WhatsApp Pelanggan (Contoh: 081234567890)</label>
-          <input type="tel" id="wa-receipt-phone-input" value="${escapeHtml(defaultPhone)}" placeholder="08xxxxxxxxxx (kosongkan untuk pilih kontak di WA)" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold text-sm" />
+  function playFnbNotificationBell(type = "ORDER") {
+    try {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) return;
+      if (!fnbState.audioCtx) fnbState.audioCtx = new AudioContextClass();
+      const ctx = fnbState.audioCtx;
+      if (ctx.state === "suspended") ctx.resume();
+
+      const now = ctx.currentTime;
+      const notes = type === "CALL" ? [880, 660, 880, 1046.5] : [587.33, 783.99, 1046.5];
+
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, now + idx * 0.18);
+
+        gain.gain.setValueAtTime(0.001, now + idx * 0.18);
+        gain.gain.exponentialRampToValueAtTime(0.32, now + idx * 0.18 + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.18 + 0.36);
+
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + idx * 0.18);
+        osc.stop(now + idx * 0.18 + 0.38);
+      });
+    } catch (e) {}
+  }
+
+  function showFnbFloatingAlertBanner({ type, title, subtitle, tableNumber, billId }) {
+    let banner = document.getElementById("fnb-floating-alert-banner");
+    if (!banner) {
+      banner = document.createElement("div");
+      banner.id = "fnb-floating-alert-banner";
+      banner.className = "fixed top-3 left-1/2 -translate-x-1/2 z-[9999] w-[94%] max-w-xl shadow-2xl transition-all";
+      document.body.appendChild(banner);
+    }
+
+    const isCall = type === "CALL";
+    banner.innerHTML = `
+      <div class="rounded-2xl p-4 border-2 ${
+        isCall
+          ? "bg-rose-950/95 border-rose-400 text-white"
+          : "bg-amber-950/95 border-amber-400 text-white"
+      } backdrop-blur-md flex flex-wrap items-center justify-between gap-3 animate-bounce">
+        <div class="flex items-center gap-3">
+          <div class="w-11 h-11 rounded-xl ${
+            isCall ? "bg-rose-500 text-white" : "bg-amber-400 text-navy-950"
+          } flex items-center justify-center text-2xl shrink-0">
+            ${isCall ? "🔔" : "📱"}
+          </div>
+          <div>
+            <div class="text-xs font-black tracking-wide uppercase">${escapeHtml(title)}</div>
+            <div class="text-[11px] text-slate-200 mt-0.5">${escapeHtml(subtitle)}</div>
+          </div>
         </div>
-
-        <div class="flex justify-end gap-2 pt-2">
-          <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 font-bold">Tutup</button>
-          <a id="btn-send-wa-receipt-link" href="${waUrl}" target="_blank" onclick="setTimeout(closeModal, 300)" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold shadow-lg inline-flex items-center gap-2">
-            <span>Kirim Struk ke WhatsApp ↗</span>
-          </a>
+        <div class="flex items-center gap-2 ml-auto">
+          <button type="button" onclick="window.fnbActions.acknowledgeAlertAndOpenTable('${escapeHtml(
+            tableNumber || ""
+          )}', '${escapeHtml(billId || "")}')" class="px-3.5 py-2 rounded-xl ${
+      isCall ? "bg-rose-500 hover:bg-rose-400 text-white" : "bg-amber-400 hover:bg-amber-300 text-navy-950"
+    } text-xs font-black shadow cursor-pointer">
+            Tanggapi Meja
+          </button>
+          <button type="button" onclick="document.getElementById('fnb-floating-alert-banner')?.remove()" class="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold cursor-pointer">
+            Tutup
+          </button>
         </div>
       </div>
-    `,
-      "max-w-md"
-    );
-
-    const phoneInp = document.getElementById("wa-receipt-phone-input");
-    const linkBtn = document.getElementById("btn-send-wa-receipt-link");
-    if (phoneInp && linkBtn) {
-      phoneInp.oninput = () => {
-        tx.customerPhone = phoneInp.value.trim();
-        linkBtn.href = buildWhatsAppReceiptUrl(tx, memberObj, earnedPts, usedPts);
-      };
-    }
-  }
-
-  function processMemberLoyaltyOnCheckout(tx) {
-    const st = getCoreAppState();
-    if (!tx || !st || !Array.isArray(st.members)) return { memberObj: null, earnedPts: 0, usedPts: 0 };
-
-    const memberObj = st.members.find((m) => m.id === fnbState.selectedMemberId);
-    const earnRate = Number(st.loyaltyConfig?.earnRateRp || 10000);
-    const pointVal = Number(st.loyaltyConfig?.pointValueRp || 500);
-
-    let earnedPts = 0;
-    let usedPts = Number(fnbState.redeemPointsUsed || 0);
-
-    if (memberObj) {
-      if (usedPts > 0) {
-        usedPts = Math.min(usedPts, Number(memberObj.points || 0));
-        const pointDiscountRp = usedPts * pointVal;
-        tx.discount = Number(tx.discount || 0) + pointDiscountRp;
-        tx.total = Math.max(0, Number(tx.total || 0) - pointDiscountRp);
-        memberObj.points = Math.max(0, Number(memberObj.points || 0) - usedPts);
-      }
-
-      earnedPts = Math.floor(Number(tx.total || 0) / Math.max(1, earnRate));
-      memberObj.points = Number(memberObj.points || 0) + earnedPts;
-      memberObj.totalSpent = Number(memberObj.totalSpent || 0) + Number(tx.total || 0);
-
-      if (memberObj.totalSpent >= 5000000) memberObj.tier = "PLATINUM";
-      else if (memberObj.totalSpent >= 1500000) memberObj.tier = "GOLD";
-      else memberObj.tier = "SILVER";
-
-      tx.customerName = `${memberObj.name} (${memberObj.phone})`;
-      tx.customerPhone = memberObj.phone;
-      tx.memberId = memberObj.id;
-      tx.pointsEarned = earnedPts;
-      tx.pointsUsed = usedPts;
-
-      persistCoreStateToCloud();
-    }
-
-    fnbState.selectedMemberId = null;
-    fnbState.redeemPointsUsed = 0;
-
-    return { memberObj, earnedPts, usedPts };
-  }
-
-  function getCoreAppState() {
-    // Prioritaskan variabel global let appState di index.html agar selalu mendapat referensi terbaru saat ganti lisensi
-    try {
-      if (typeof appState !== "undefined" && appState) {
-        window.appState = appState;
-        return appState;
-      }
-    } catch (e) {}
-    if (window.appState) return window.appState;
-    try {
-      const key = typeof STORAGE_KEY !== "undefined" ? STORAGE_KEY : "ARTUR_POS_ERP_STATE_V7";
-      const raw = localStorage.getItem(key);
-      if (raw) {
-        return JSON.parse(raw);
-      }
-    } catch (e) {}
-    return null;
-  }
-
-  function getCoreCart() {
-    try {
-      if (typeof cart !== "undefined" && Array.isArray(cart)) return cart;
-    } catch (e) {}
-    if (!Array.isArray(window.cart)) window.cart = [];
-    return window.cart;
-  }
-
-  function setCoreCart(newItems) {
-    try {
-      if (typeof cart !== "undefined" && Array.isArray(cart)) {
-        cart.length = 0;
-        newItems.forEach((item) => cart.push(item));
-        return;
-      }
-    } catch (e) {}
-    window.cart = newItems;
-  }
-
-  function getActiveTabName() {
-    try {
-      if (typeof activeTab !== "undefined") return activeTab;
-    } catch (e) {}
-    return window.activeTab || "pos";
-  }
-
-  function navigatePosTab(tabId) {
-    if (typeof window.switchTab === "function") {
-      window.switchTab(tabId);
-    } else if (typeof switchTab === "function") {
-      switchTab(tabId);
-    }
-  }
-
-  function rerenderPosScreen() {
-    if (typeof window.renderCurrentModule === "function") {
-      window.renderCurrentModule();
-    } else if (typeof renderCurrentModule === "function") {
-      renderCurrentModule();
-    }
-  }
-
-  // Normalisasi ID Tenant selalu memakai kode lisensi murni (tanpa prefix TENANT_)
-  function getFnbTenantId() {
-    const st = getCoreAppState();
-    let rawCode = st?.license?.code;
-    if (!rawCode) {
-      try {
-        const key = typeof STORAGE_KEY !== "undefined" ? STORAGE_KEY : "ARTUR_POS_ERP_STATE_V7";
-        const parsed = JSON.parse(localStorage.getItem(key) || "{}");
-        rawCode = parsed?.license?.code;
-      } catch (e) {}
-    }
-    return String(rawCode || "DEFAULT_TENANT")
-      .trim()
-      .toUpperCase()
-      .replace(/^TENANT_/, "");
-  }
-
-  // Deteksi otomatis perpindahan kode lisensi agar Denah Meja, Open Bill & KDS terisolasi per lisensi
-  function checkFnbTenantChangeAndResync() {
-    const currentTenant = getFnbTenantId();
-    if (!currentTenant || currentTenant === "DEFAULT_TENANT") return;
-
-    if (fnbState.activeTenantId !== currentTenant) {
-      window.onArturLicenseChanged(currentTenant);
-    }
-  }
-
-  function getSupaClient() {
-    try {
-      if (typeof supabaseClient !== "undefined" && supabaseClient) return supabaseClient;
-    } catch (e) {}
-    if (window.supabaseClient) return window.supabaseClient;
-
-    const st = getCoreAppState();
-    const url = st?.config?.supabaseUrl || (typeof DEFAULT_SUPABASE_URL !== "undefined" ? DEFAULT_SUPABASE_URL : "");
-    const key = st?.config?.supabaseKey || (typeof DEFAULT_SUPABASE_KEY !== "undefined" ? DEFAULT_SUPABASE_KEY : "");
-    if (window.supabase && url && key) {
-      window.supabaseClient = window.supabase.createClient(url, key);
-      return window.supabaseClient;
-    }
-    return null;
-  }
-
-  function persistCoreStateToCloud() {
-    try {
-      if (typeof saveStateLocal === "function") {
-        saveStateLocal(true);
-      } else if (typeof window.saveStateLocal === "function") {
-        window.saveStateLocal(true);
-      } else {
-        const st = getCoreAppState();
-        const key = typeof STORAGE_KEY !== "undefined" ? STORAGE_KEY : "ARTUR_POS_ERP_STATE_V7";
-        if (st) localStorage.setItem(key, JSON.stringify(st));
-      }
-    } catch (e) {}
+    `;
   }
 
   // ==========================================================================
-  // 2. PENYIMPANAN LOKAL & SINKRONISASI SUPABASE REALTIME
+  // 4. CLOUD SYNC & REALTIME SUBSCRIPTION (SUPABASE)
   // ==========================================================================
-  function getFnbStorageKey(overrideTenant) {
-    const tid = String(overrideTenant || getFnbTenantId())
-      .trim()
-      .toUpperCase()
-      .replace(/^TENANT_/, "");
-    return "ARTUR_FNB_CACHE_" + tid;
-  }
-
-  function loadFnbLocalCache(overrideTenant) {
-    try {
-      const raw = localStorage.getItem(getFnbStorageKey(overrideTenant));
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        fnbState.tables = Array.isArray(parsed.tables) ? parsed.tables : [];
-        fnbState.openBills = Array.isArray(parsed.openBills) ? parsed.openBills : [];
-        fnbState.kdsOrders = Array.isArray(parsed.kdsOrders) ? parsed.kdsOrders : [];
-      } else {
-        fnbState.tables = [];
-        fnbState.openBills = [];
-        fnbState.kdsOrders = [];
-      }
-    } catch (e) {}
-  }
-
-  function saveFnbLocalCache(overrideTenant) {
-    try {
-      localStorage.setItem(
-        getFnbStorageKey(overrideTenant),
-        JSON.stringify({
-          tables: fnbState.tables,
-          openBills: fnbState.openBills,
-          kdsOrders: fnbState.kdsOrders,
-          updatedAt: new Date().toISOString()
-        })
-      );
-      updateSidebarBadges();
-    } catch (e) {}
-  }
-
-  function seedDefaultTablesIfEmpty(overrideTenant) {
+  function seedDefaultTablesIfEmpty() {
     if (fnbState.tables.length > 0) return;
-    const tenantId = String(overrideTenant || getFnbTenantId())
-      .trim()
-      .toUpperCase()
-      .replace(/^TENANT_/, "");
-    if (!tenantId || tenantId === "DEFAULT_TENANT") return;
-
+    const tenant = getFnbTenantId();
+    const now = new Date().toISOString();
     const defaults = [
-      { number: "M-01", area: "Indoor AC", cap: 2 },
-      { number: "M-02", area: "Indoor AC", cap: 4 },
-      { number: "M-03", area: "Indoor AC", cap: 4 },
-      { number: "M-04", area: "Indoor AC", cap: 6 },
-      { number: "O-01", area: "Outdoor / Teras", cap: 4 },
-      { number: "O-02", area: "Outdoor / Teras", cap: 4 },
-      { number: "VIP-1", area: "VIP Room", cap: 10 },
-      { number: "TA-01", area: "Take Away / Ojol", cap: 1 }
+      { id: `${tenant}-TBL-01`, tenant_id: tenant, table_number: "01", area_name: "Indoor AC", capacity: 4, status: "KOSONG", active_bill_id: null, updated_at: now },
+      { id: `${tenant}-TBL-02`, tenant_id: tenant, table_number: "02", area_name: "Indoor AC", capacity: 4, status: "KOSONG", active_bill_id: null, updated_at: now },
+      { id: `${tenant}-TBL-03`, tenant_id: tenant, table_number: "03", area_name: "Indoor AC", capacity: 2, status: "KOSONG", active_bill_id: null, updated_at: now },
+      { id: `${tenant}-TBL-04`, tenant_id: tenant, table_number: "04", area_name: "Outdoor / Teras", capacity: 4, status: "KOSONG", active_bill_id: null, updated_at: now },
+      { id: `${tenant}-TBL-05`, tenant_id: tenant, table_number: "05", area_name: "Outdoor / Teras", capacity: 6, status: "KOSONG", active_bill_id: null, updated_at: now },
+      { id: `${tenant}-TBL-06`, tenant_id: tenant, table_number: "06", area_name: "VIP / Sofa", capacity: 8, status: "KOSONG", active_bill_id: null, updated_at: now }
     ];
-
-    fnbState.tables = defaults.map((d, idx) => ({
-      id: "TBL-" + tenantId + "-" + (idx + 1),
-      tenant_id: tenantId,
-      table_number: d.number,
-      area_name: d.area,
-      capacity: d.cap,
-      status: "KOSONG",
-      active_bill_id: null,
-      merged_into_table_id: null,
-      updated_at: new Date().toISOString()
-    }));
-
-    saveFnbLocalCache(tenantId);
-    syncTablesToCloud(fnbState.tables);
+    fnbState.tables = defaults;
+    saveFnbLocalCache();
+    syncTablesToCloud(defaults);
   }
 
-  async function pullFnbFromCloud(overrideTenantId) {
+  async function pullFnbFromCloud(explicitTenant) {
     const sb = getSupaClient();
     if (!sb) return;
-    const rawTenant = String(overrideTenantId || getFnbTenantId())
-      .trim()
-      .toUpperCase()
-      .replace(/^TENANT_/, "");
+    const rawTenant = String(explicitTenant || getFnbTenantId()).trim().toUpperCase().replace(/^TENANT_/, "");
     if (!rawTenant || rawTenant === "DEFAULT_TENANT") return;
-
-    const tenantCandidates = [rawTenant, "TENANT_" + rawTenant];
 
     try {
       const [tblRes, billRes, kdsRes] = await Promise.all([
-        sb.from("artur_tables").select("*").in("tenant_id", tenantCandidates).order("table_number", { ascending: true }),
-        sb.from("artur_open_bills").select("*").in("tenant_id", tenantCandidates).eq("status", "OPEN"),
+        sb.from("artur_tables").select("*").eq("tenant_id", rawTenant).order("table_number", { ascending: true }),
+        sb.from("artur_open_bills").select("*").eq("tenant_id", rawTenant).eq("status", "OPEN"),
         sb
           .from("artur_kds_orders")
           .select("*")
-          .in("tenant_id", tenantCandidates)
-          .order("created_at", { ascending: false })
-          .limit(60)
+          .eq("tenant_id", rawTenant)
+          .in("status", ["ANTRI", "DIMASAK", "SIAP"])
+          .order("created_at", { ascending: true })
       ]);
 
-      // Pastikan lisensi tidak berubah saat request jaringan sedang berlangsung
-      if (getFnbTenantId() !== rawTenant && !overrideTenantId) return;
+      if (Array.isArray(tblRes.data) && tblRes.data.length > 0) {
+        const mergedTables = [];
+        tblRes.data.forEach((cloudTbl) => {
+          const normalizedTbl = { ...cloudTbl, tenant_id: rawTenant };
+          const localMatch = fnbState.tables.find(
+            (t) =>
+              t.id === cloudTbl.id ||
+              String(t.table_number || "").trim().toUpperCase() ===
+                String(cloudTbl.table_number || "").trim().toUpperCase()
+          );
 
-      if (Array.isArray(tblRes.data)) {
-        if (tblRes.data.length > 0) {
-          const mergedTables = [];
-          tblRes.data.forEach((cloudTbl) => {
-            const normalizedTbl = { ...cloudTbl, tenant_id: rawTenant };
-            const localMatch = fnbState.tables.find(
-              (t) =>
-                t.id === cloudTbl.id ||
-                String(t.table_number || "").trim().toUpperCase() ===
-                  String(cloudTbl.table_number || "").trim().toUpperCase()
-            );
+          // Deteksi panggilan pelayan / minta bill baru dari meja
+          if (
+            normalizedTbl.status === "MENUNGGU_BILL" &&
+            (!localMatch || localMatch.status !== "MENUNGGU_BILL") &&
+            !fnbState.alertedCallTableIds.has(normalizedTbl.id + "_" + normalizedTbl.updated_at)
+          ) {
+            fnbState.alertedCallTableIds.add(normalizedTbl.id + "_" + normalizedTbl.updated_at);
+            playFnbNotificationBell("CALL");
+            showFnbFloatingAlertBanner({
+              type: "CALL",
+              title: `🔔 PANGGILAN PELAYAN / MINTA BILL — MEJA ${normalizedTbl.table_number}`,
+              subtitle: `Area ${normalizedTbl.area_name || "Utama"} meminta bantuan pelayan atau tagihan bill.`,
+              tableNumber: normalizedTbl.table_number,
+              billId: normalizedTbl.active_bill_id || ""
+            });
+          }
 
-            // Deteksi perubahan status menjadi MENUNGGU_BILL (Panggil Pelayan / Minta Bill)
-            if (normalizedTbl.status === "MENUNGGU_BILL") {
-              const alertKey = `CALL_${normalizedTbl.id}_${normalizedTbl.updated_at || ""}`;
-              if (!fnbState.notifiedAlertKeys.has(alertKey)) {
-                fnbState.notifiedAlertKeys.add(alertKey);
-                triggerCashierFnbAlert({
-                  type: "CALL_WAITER",
-                  tableNumber: normalizedTbl.table_number,
-                  title: `🔔 PANGGILAN PELAYAN / MINTA BILL — MEJA ${normalizedTbl.table_number}`,
-                  message: `Pelanggan di Meja ${normalizedTbl.table_number} menekan tombol Panggil / Minta Bill!`,
-                  tableId: normalizedTbl.id
-                });
-              }
-            }
-
-            mergedTables.push(localMatch ? { ...localMatch, ...normalizedTbl } : normalizedTbl);
-          });
-          fnbState.tables = mergedTables;
-        } else {
-          fnbState.tables = fnbState.tables.filter((t) => String(t.tenant_id || "").toUpperCase() === rawTenant);
-        }
+          mergedTables.push(localMatch ? { ...localMatch, ...normalizedTbl } : normalizedTbl);
+        });
+        fnbState.tables = mergedTables;
       }
 
       if (Array.isArray(billRes.data)) {
@@ -756,22 +688,21 @@
           const normalizedBill = { ...cloudBill, tenant_id: rawTenant };
           cloudOpenMap.set(normalizedBill.id, normalizedBill);
 
-          // Deteksi pesanan baru masuk dari QR Self-Order pelanggan
-          if (normalizedBill.source === "QR_SELF_ORDER" && normalizedBill.has_unread_qr_order) {
-            const qrAlertKey = `QR_BILL_${normalizedBill.id}_${normalizedBill.updated_at || ""}`;
-            if (!fnbState.notifiedAlertKeys.has(qrAlertKey)) {
-              fnbState.notifiedAlertKeys.add(qrAlertKey);
-              const itemCount = (normalizedBill.items_json || []).reduce((s, it) => s + Number(it.qty || 1), 0);
-              triggerCashierFnbAlert({
-                type: "QR_ORDER",
-                tableNumber: normalizedBill.table_number,
-                title: `📱 PESANAN SELF-ORDER BARU — MEJA ${normalizedBill.table_number}`,
-                message: `${normalizedBill.customer_name || "Tamu"} mengirim ${itemCount} item pesanan (${formatRp(
-                  normalizedBill.grand_total || 0
-                )}) ke Dapur!`,
-                billId: normalizedBill.id
-              });
-            }
+          // Deteksi pesanan Self-Order QR baru masuk
+          if (
+            normalizedBill.has_unread_qr_order &&
+            !fnbState.alertedQrOrderIds.has(normalizedBill.id + "_" + normalizedBill.updated_at)
+          ) {
+            fnbState.alertedQrOrderIds.add(normalizedBill.id + "_" + normalizedBill.updated_at);
+            playFnbNotificationBell("ORDER");
+            const itemCount = (normalizedBill.items_json || []).reduce((s, x) => s + Number(x.qty || 1), 0);
+            showFnbFloatingAlertBanner({
+              type: "ORDER",
+              title: `📱 PESANAN SELF-ORDER QR BARU — MEJA ${normalizedBill.table_number}`,
+              subtitle: `Tamu: ${normalizedBill.customer_name || "Tamu QR"} (${itemCount} item) telah dikirim ke dapur.`,
+              tableNumber: normalizedBill.table_number,
+              billId: normalizedBill.id
+            });
           }
 
           const matchedTbl = fnbState.tables.find(
@@ -788,7 +719,6 @@
 
         const nowMs = Date.now();
         const recentLocalOnly = fnbState.openBills.filter((b) => {
-          if (String(b.tenant_id || "").toUpperCase() !== rawTenant) return false;
           if (b.status !== "OPEN" || cloudOpenMap.has(b.id)) return false;
           const ageMs = nowMs - new Date(b.updated_at || b.opened_at || 0).getTime();
           return ageMs < 10000;
@@ -813,7 +743,6 @@
         });
         const nowMs = Date.now();
         const recentLocalKds = fnbState.kdsOrders.filter((k) => {
-          if (String(k.tenant_id || "").toUpperCase() !== rawTenant) return false;
           if (cloudKdsMap.has(k.id)) return false;
           const ageMs = nowMs - new Date(k.created_at || 0).getTime();
           return ageMs < 10000;
@@ -821,7 +750,8 @@
         fnbState.kdsOrders = [...Array.from(cloudKdsMap.values()), ...recentLocalKds];
       }
 
-      saveFnbLocalCache(rawTenant);
+      saveFnbLocalCache();
+      updateSidebarBadges();
       const tab = getActiveTabName();
       if (tab === "fnb_tables" || tab === "fnb_kds") {
         rerenderPosScreen();
@@ -864,7 +794,9 @@
     if (fnbState.realtimeChannel && fnbState.subscribedTenantId === tenantId) return;
 
     if (fnbState.realtimeChannel) {
-      try { sb.removeChannel(fnbState.realtimeChannel); } catch (e) {}
+      try {
+        sb.removeChannel(fnbState.realtimeChannel);
+      } catch (e) {}
       fnbState.realtimeChannel = null;
     }
 
@@ -875,22 +807,7 @@
         .on(
           "postgres_changes",
           { event: "*", schema: "public", table: "artur_tables", filter: `tenant_id=eq.${tenantId}` },
-          (payload) => {
-            if (payload?.new?.status === "MENUNGGU_BILL") {
-              const alertKey = `CALL_${payload.new.id}_${payload.new.updated_at || ""}`;
-              if (!fnbState.notifiedAlertKeys.has(alertKey)) {
-                fnbState.notifiedAlertKeys.add(alertKey);
-                triggerCashierFnbAlert({
-                  type: "CALL_WAITER",
-                  tableNumber: payload.new.table_number,
-                  title: `🔔 PANGGILAN PELAYAN / MINTA BILL — MEJA ${payload.new.table_number}`,
-                  message: `Pelanggan di Meja ${payload.new.table_number} memanggil pelayan / minta tagihan bill!`,
-                  tableId: payload.new.id
-                });
-              }
-            }
-            pullFnbFromCloud(tenantId);
-          }
+          () => pullFnbFromCloud(tenantId)
         )
         .on(
           "postgres_changes",
@@ -899,353 +816,1325 @@
         )
         .on(
           "postgres_changes",
-          { event: "INSERT", schema: "public", table: "artur_kds_orders", filter: `tenant_id=eq.${tenantId}` },
-          (payload) => {
-            const newOrder = payload?.new;
-            if (newOrder && newOrder.order_type === "QR_ORDER") {
-              const kdsKey = `KDS_QR_${newOrder.bill_id || newOrder.id}`;
-              if (!fnbState.notifiedAlertKeys.has(kdsKey)) {
-                fnbState.notifiedAlertKeys.add(kdsKey);
-                triggerCashierFnbAlert({
-                  type: "QR_ORDER",
-                  tableNumber: newOrder.table_number,
-                  title: `🔥 PESANAN QR MEJA ${newOrder.table_number} MASUK DAPUR!`,
-                  message: `Tiket ${newOrder.order_number || ""} (${newOrder.station || "KITCHEN"}) siap diproses.`,
-                  billId: newOrder.bill_id
-                });
-              }
-            } else {
-              playFnbNotificationBell("ORDER");
-            }
-            pullFnbFromCloud(tenantId);
-          }
+          { event: "*", schema: "public", table: "artur_kds_orders", filter: `tenant_id=eq.${tenantId}` },
+          () => pullFnbFromCloud(tenantId)
         )
         .subscribe();
     } catch (e) {}
   }
 
-  function setupAudioAutoUnlock() {
-    const unlockFn = () => {
-      try {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (!AudioCtx) return;
-        if (!fnbState.unlockedAudioCtx) {
-          fnbState.unlockedAudioCtx = new AudioCtx();
-        }
-        if (fnbState.unlockedAudioCtx.state === "suspended") {
-          fnbState.unlockedAudioCtx.resume();
-        }
-      } catch (e) {}
-    };
-    ["click", "touchstart", "keydown"].forEach((evt) => {
-      document.addEventListener(evt, unlockFn, { once: false, passive: true });
-    });
+  // ==========================================================================
+  // 5. CRM LOYALTY & POIN MEMBER
+  // ==========================================================================
+  function ensureCrmLoyaltyStore() {
+    const st = getCoreAppState();
+    if (!st) return;
+    if (!Array.isArray(st.members)) st.members = [];
+    if (!st.loyaltyConfig) {
+      st.loyaltyConfig = {
+        earnRupiahPerPoint: 10000,
+        redeemPointValueRupiah: 500,
+        minRedeemPoints: 10
+      };
+    }
   }
 
-  function playFnbNotificationBell(alertType = "ORDER") {
-    try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = fnbState.unlockedAudioCtx || new AudioCtx();
-      fnbState.unlockedAudioCtx = ctx;
-      if (ctx.state === "suspended") ctx.resume();
+  function processMemberLoyaltyOnCheckout(tx) {
+    const st = getCoreAppState();
+    if (!st || !Array.isArray(st.members)) return { memberObj: null, earnedPts: 0, usedPts: 0 };
 
-      const now = ctx.currentTime;
-      // Nada lonceng 3 ketukan (Ding-Dong-Ding) agar terdengar jelas oleh kasir & waiters
-      const notes =
-        alertType === "CALL_WAITER"
-          ? [
-              { freq: 987.77, start: 0, dur: 0.22 },
-              { freq: 783.99, start: 0.24, dur: 0.22 },
-              { freq: 987.77, start: 0.48, dur: 0.35 }
-            ]
-          : [
-              { freq: 659.25, start: 0, dur: 0.18 },
-              { freq: 880.0, start: 0.2, dur: 0.18 },
-              { freq: 1174.66, start: 0.4, dur: 0.35 }
-            ];
-
-      notes.forEach((n) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = "triangle";
-        osc.frequency.setValueAtTime(n.freq, now + n.start);
-        gain.gain.setValueAtTime(0.32, now + n.start);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + n.start + n.dur);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(now + n.start);
-        osc.stop(now + n.start + n.dur + 0.02);
-      });
-    } catch (e) {}
-  }
-
-  function triggerCashierFnbAlert({ type, tableNumber, title, message, tableId, billId }) {
-    playFnbNotificationBell(type);
-    if (typeof showToast === "function") {
-      showToast(title, type === "CALL_WAITER" ? "warning" : "info");
+    const memberId = fnbState.selectedMemberId || tx.memberId;
+    const member = st.members.find((m) => String(m.id) === String(memberId));
+    if (!member) {
+      fnbState.selectedMemberId = null;
+      fnbState.redeemPointsUsed = 0;
+      return { memberObj: null, earnedPts: 0, usedPts: 0 };
     }
 
-    let dock = document.getElementById("fnb-floating-alert-dock");
-    if (!dock) {
-      dock = document.createElement("div");
-      dock.id = "fnb-floating-alert-dock";
-      dock.className = "fixed top-4 right-4 z-[9999] flex flex-col gap-2.5 max-w-sm w-full pointer-events-none px-3 sm:px-0";
-      document.body.appendChild(dock);
-    }
+    const cfg = st.loyaltyConfig || { earnRupiahPerPoint: 10000, redeemPointValueRupiah: 500 };
+    const usedPts = Math.min(Number(member.points || 0), Number(fnbState.redeemPointsUsed || 0));
+    const earnedPts = Math.floor(Number(tx.total || 0) / Math.max(1000, Number(cfg.earnRupiahPerPoint || 10000)));
 
-    const cardId = "fnb-alert-card-" + Date.now() + "-" + Math.random().toString(36).slice(2, 5);
-    const isCall = type === "CALL_WAITER";
-    const card = document.createElement("div");
-    card.id = cardId;
-    card.className = `pointer-events-auto rounded-2xl border-2 p-4 shadow-2xl text-white transition-all ${
-      isCall
-        ? "bg-rose-600 border-rose-300 animate-bounce"
-        : "bg-navy-900 border-amber-400"
-    }`;
+    member.points = Math.max(0, Number(member.points || 0) - usedPts + earnedPts);
+    member.totalSpent = Number(member.totalSpent || 0) + Number(tx.total || 0);
+    member.visitCount = Number(member.visitCount || 0) + 1;
+    member.lastVisit = new Date().toISOString();
 
-    card.innerHTML = `
-      <div class="flex items-start justify-between gap-2">
-        <div class="flex items-center gap-2">
-          <span class="text-xl">${isCall ? "🔔" : "🍽️"}</span>
-          <div class="text-xs font-black tracking-wide uppercase">${escapeHtml(title)}</div>
-        </div>
-        <button type="button" onclick="document.getElementById('${cardId}')?.remove()" class="text-white/80 hover:text-white font-bold text-sm px-1">✕</button>
-      </div>
-      <p class="text-xs mt-1.5 opacity-95 leading-relaxed">${escapeHtml(message)}</p>
-      <div class="flex items-center gap-2 mt-3">
-        <button type="button" id="btn-act-${cardId}" class="flex-1 py-2 px-3 rounded-xl font-extrabold text-xs shadow ${
-          isCall ? "bg-white text-rose-700 hover:bg-rose-50" : "bg-amber-400 text-navy-950 hover:bg-amber-300"
-        }">
-          ${isCall ? "Tanggapi & Buka Meja" : "Lihat Pesanan & KDS"}
-        </button>
-        <button type="button" onclick="document.getElementById('${cardId}')?.remove()" class="py-2 px-3 rounded-xl bg-black/25 hover:bg-black/40 text-xs font-bold">
-          Tutup
-        </button>
-      </div>
-    `;
+    fnbState.selectedMemberId = null;
+    fnbState.redeemPointsUsed = 0;
+    persistCoreStateToCloud();
 
-    dock.prepend(card);
-
-    // Hentikan animasi bounce setelah 4 detik agar mudah dibaca namun tetap mencolok
-    setTimeout(() => {
-      card.classList.remove("animate-bounce");
-    }, 4000);
-
-    document.getElementById(`btn-act-${cardId}`)?.addEventListener("click", async () => {
-      card.remove();
-      if (tableId) {
-        const tbl = fnbState.tables.find((t) => t.id === tableId);
-        if (tbl && tbl.status === "MENUNGGU_BILL") {
-          tbl.status = tbl.active_bill_id ? "TERISI" : "KOSONG";
-          tbl.updated_at = new Date().toISOString();
-          saveFnbLocalCache();
-          syncTablesToCloud([tbl]);
-        }
-      }
-      if (billId) {
-        const b = fnbState.openBills.find((x) => x.id === billId);
-        if (b) {
-          b.has_unread_qr_order = false;
-          saveFnbLocalCache();
-        }
-      }
-      navigatePosTab("fnb_tables");
-    });
+    return { memberObj: member, earnedPts, usedPts };
   }
 
   // ==========================================================================
-  // 3. INJEKSI MENU SIDEBAR, HOOK KASIR UTAMA & KOMPRESI FOTO MENU
+  // 6. KDS MULTI-STATION TICKET BUILDER & OPEN BILL LOGIC
+  // ==========================================================================
+  function createMultiStationKdsTickets({ tenantId, billId, tableNumber, orderType, items, notes, now }) {
+    const st = getCoreAppState();
+    const products = st?.products || [];
+    const currentMode = getActiveBusinessMode();
+    const groupedByStation = {};
+
+    (items || []).forEach((it) => {
+      if (currentMode === "HYBRID" && resolveProductDivision(it) === "RETAIL") {
+        return;
+      }
+      const prod = products.find((p) => p.id === (it.productId || it.id));
+      const station = (it.station || prod?.kdsStation || "KITCHEN").toUpperCase();
+      if (!groupedByStation[station]) groupedByStation[station] = [];
+      groupedByStation[station].push({ ...it, station });
+    });
+
+    const stations = Object.keys(groupedByStation);
+    if (!stations.length) return [];
+
+    return stations.map((station, idx) => ({
+      id: `KDS-${Date.now()}-${idx}-${Math.floor(Math.random() * 900 + 100)}`,
+      tenant_id: tenantId,
+      bill_id: billId,
+      order_number: `ORD-${String(Date.now()).slice(-4)}`,
+      table_number: tableNumber || "COUNTER",
+      order_type: orderType || "DINE_IN",
+      station,
+      status: "ANTRI",
+      items_json: groupedByStation[station],
+      notes: notes || "",
+      target_minutes: 12,
+      created_at: now,
+      started_at: null,
+      completed_at: null
+    }));
+  }
+
+  function finalizePaidOpenBill(billId) {
+    const bill = fnbState.openBills.find((b) => b.id === billId);
+    if (bill) {
+      bill.status = "PAID";
+      bill.has_unread_qr_order = false;
+      bill.updated_at = new Date().toISOString();
+    }
+
+    fnbState.tables.forEach((t) => {
+      if (t.active_bill_id === billId) {
+        t.status = "KOSONG";
+        t.active_bill_id = null;
+        t.merged_into_table_id = null;
+        t.updated_at = new Date().toISOString();
+      }
+    });
+
+    fnbState.activeBillIdForPos = null;
+    saveFnbLocalCache();
+    syncFnbToCloud(bill, null);
+    updateSidebarBadges();
+  }
+
+  function finalizePartialSplitBillPayment() {
+    const ctx = fnbState.splitPartialContext;
+    if (!ctx) return;
+    const bill = fnbState.openBills.find((b) => b.id === ctx.billId);
+    if (bill) {
+      const remaining = [];
+      (bill.items_json || []).forEach((it, idx) => {
+        const paidQty = Number(ctx.paidIndicesQty[idx] || 0);
+        const leftQty = Number(it.qty || 1) - paidQty;
+        if (leftQty > 0) {
+          remaining.push({ ...it, qty: leftQty });
+        }
+      });
+      if (remaining.length === 0) {
+        finalizePaidOpenBill(bill.id);
+      } else {
+        bill.items_json = remaining;
+        bill.subtotal = remaining.reduce((s, x) => s + Number(x.price || 0) * Number(x.qty || 1), 0);
+        bill.grand_total = bill.subtotal;
+        bill.updated_at = new Date().toISOString();
+        saveFnbLocalCache();
+        syncFnbToCloud(bill, null);
+      }
+    }
+    fnbState.splitPartialContext = null;
+  }
+
+  // ==========================================================================
+  // 7. INJEKSI UI KE POS (SIDEBAR, TOMBOL KERANJANG, MASTER MENU, WA RECEIPT)
   // ==========================================================================
   function injectSidebarNavigation() {
     const nav = document.getElementById("sidebar-nav");
-    if (!nav) return;
+    if (!nav || document.getElementById("nav-btn-fnb_tables")) return;
 
-    const st = getCoreAppState();
-    const membersCount = (st?.members || []).length;
-    const occupiedTablesCount = fnbState.tables.filter((t) => !t.merged_into_table_id && t.status !== "KOSONG").length;
-    const activeKdsCount = fnbState.kdsOrders.filter((k) => k.status !== "SELESAI").length;
-
-    const customNavItems = [
-      {
-        id: "fnb_tables",
-        label: "Denah Meja & Open Bill",
-        icon: "utensils",
-        badgeId: "badge-fnb-tables",
-        badgeCount: occupiedTablesCount,
-        badgeColor: "bg-amber-500 text-navy-950"
-      },
-      {
-        id: "fnb_kds",
-        label: "Kitchen Display (KDS)",
-        icon: "flame",
-        badgeId: "badge-fnb-kds",
-        badgeCount: activeKdsCount,
-        badgeColor: "bg-rose-600 text-white"
-      },
-      {
-        id: "crm_members",
-        label: "CRM Loyalty & Poin",
-        icon: "award",
-        badgeId: "badge-crm-members",
-        badgeCount: membersCount,
-        badgeColor: "bg-emerald-600 text-white"
-      }
+    const customTabs = [
+      { id: "fnb_tables", icon: "🪑", label: "Denah Meja & Open Bill", badgeId: "badge-fnb-tables" },
+      { id: "fnb_kds", icon: "👨‍🍳", label: "Kitchen Display (KDS)", badgeId: "badge-fnb-kds" },
+      { id: "crm_members", icon: "👑", label: "CRM Loyalty & Poin", badgeId: "badge-crm-members" }
     ];
 
-    customNavItems.forEach((item) => {
-      if (document.getElementById("nav-btn-" + item.id)) return;
+    const firstChild = nav.children[1] || nav.firstChild;
+    customTabs.forEach((tab) => {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.id = "nav-btn-" + item.id;
-      btn.setAttribute("data-fnb-tab", item.id);
+      btn.id = `nav-btn-${tab.id}`;
       btn.className =
-        "w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-300 hover:bg-slate-800/80 hover:text-white transition";
+        "w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-300 hover:bg-slate-800/80 hover:text-white transition cursor-pointer";
       btn.innerHTML = `
         <span class="flex items-center gap-2.5 truncate">
-          <i data-lucide="${item.icon}" class="w-4 h-4 shrink-0 text-amber-400"></i>
-          <span class="truncate">${item.label}</span>
+          <span class="text-base">${tab.icon}</span>
+          <span class="truncate">${tab.label}</span>
         </span>
-        <span id="${item.badgeId}" class="px-2 py-0.5 rounded-full text-[10px] font-black ${item.badgeColor}">${item.badgeCount}</span>
+        <span id="${tab.badgeId}" class="px-2 py-0.5 rounded-full text-[10px] font-black bg-cyan-500/20 text-cyan-300">0</span>
       `;
-      btn.onclick = () => navigatePosTab(item.id);
-
-      const posBtn = nav.querySelector('button[onclick*="\'pos\'"]') || nav.firstElementChild;
-      if (posBtn && posBtn.nextSibling) {
-        nav.insertBefore(btn, posBtn.nextSibling);
+      btn.onclick = () => switchToCustomFnbTab(tab.id);
+      if (firstChild) {
+        nav.insertBefore(btn, firstChild);
       } else {
         nav.appendChild(btn);
       }
     });
 
     updateSidebarBadges();
-    if (typeof safeIcons === "function") safeIcons();
+  }
+
+  function switchToCustomFnbTab(tabId) {
+    try {
+      window.currentTab = tabId;
+      if (typeof currentTab !== "undefined") currentTab = tabId;
+    } catch (e) {}
+
+    document.querySelectorAll("#sidebar-nav button").forEach((b) => {
+      b.classList.remove("bg-cyanbrand-500", "text-navy-950", "font-black");
+    });
+    const activeBtn = document.getElementById(`nav-btn-${tabId}`);
+    if (activeBtn) {
+      activeBtn.classList.add("bg-cyanbrand-500", "text-navy-950", "font-black");
+    }
+
+    if (tabId === "fnb_tables") renderFnbTablesView();
+    else if (tabId === "fnb_kds") renderFnbKdsView();
+    else if (tabId === "crm_members") renderCrmMembersView();
   }
 
   function updateSidebarBadges() {
-    const activeTabNow = getActiveTabName();
-    const occupiedTablesCount = fnbState.tables.filter((t) => !t.merged_into_table_id && t.status !== "KOSONG").length;
-    const activeKdsCount = fnbState.kdsOrders.filter((k) => k.status !== "SELESAI").length;
+    const activeBills = fnbState.openBills.filter((b) => b.status === "OPEN").length;
+    const activeKds = fnbState.kdsOrders.filter((k) => k.status !== "SELESAI").length;
     const membersCount = (getCoreAppState()?.members || []).length;
 
-    const tblBadge = document.getElementById("badge-fnb-tables");
-    if (tblBadge) tblBadge.textContent = String(occupiedTablesCount);
+    const bTbl = document.getElementById("badge-fnb-tables");
+    const bKds = document.getElementById("badge-fnb-kds");
+    const bCrm = document.getElementById("badge-crm-members");
+    if (bTbl) bTbl.textContent = String(activeBills);
+    if (bKds) bKds.textContent = String(activeKds);
+    if (bCrm) bCrm.textContent = String(membersCount);
+  }
 
-    const kdsBadge = document.getElementById("badge-fnb-kds");
-    if (kdsBadge) kdsBadge.textContent = String(activeKdsCount);
+  function injectPosFnbActionBar() {
+    const checkoutBtn =
+      document.querySelector("button[onclick*='completeCheckout']") ||
+      Array.from(document.querySelectorAll("button")).find((b) => b.textContent.includes("Bayar & Cetak"));
+    if (!checkoutBtn || document.getElementById("fnb-pos-cart-bar")) return;
 
-    const crmBadge = document.getElementById("badge-crm-members");
-    if (crmBadge) crmBadge.textContent = String(membersCount);
+    const bar = document.createElement("div");
+    bar.id = "fnb-pos-cart-bar";
+    bar.className = "grid grid-cols-2 gap-2 pt-2";
 
-    ["fnb_tables", "fnb_kds", "crm_members"].forEach((tabKey) => {
-      const btn = document.getElementById("nav-btn-" + tabKey);
-      if (!btn) return;
-      if (activeTabNow === tabKey) {
-        btn.className =
-          "w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-extrabold bg-cyanbrand-500 text-navy-950 shadow-md transition";
-      } else {
-        btn.className =
-          "w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-300 hover:bg-slate-800/80 hover:text-white transition";
-      }
+    const activeBill = fnbState.openBills.find((b) => b.id === fnbState.activeBillIdForPos);
+    const activeTableLabel = activeBill ? `Meja ${activeBill.table_number}` : "Pilih / Simpan Meja";
+
+    bar.innerHTML = `
+      <button type="button" onclick="window.fnbActions.openSaveToTableModal()" class="px-3 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-600 dark:text-amber-300 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition">
+        <span>🍽️</span>
+        <span>${escapeHtml(activeTableLabel)}</span>
+      </button>
+      <button type="button" onclick="window.fnbActions.sendCurrentCartToKdsOnly()" class="px-3 py-2.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-700 dark:text-cyan-300 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition">
+        <span>👨‍🍳</span>
+        <span>Kirim ke Dapur / KDS</span>
+      </button>
+    `;
+
+    checkoutBtn.parentNode.appendChild(bar);
+  }
+
+  function injectMenuSetupButtonsToProducts() {
+    const st = getCoreAppState();
+    const products = st?.products || [];
+    if (!products.length) return;
+
+    const rows = document.querySelectorAll("#module-container table tbody tr");
+    rows.forEach((tr, idx) => {
+      if (tr.querySelector(".btn-fnb-menu-media")) return;
+      const prod = products[idx];
+      if (!prod) return;
+
+      const actionCell = tr.lastElementChild;
+      if (!actionCell) return;
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className =
+        "btn-fnb-menu-media ml-1.5 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-600 dark:text-amber-300 text-[11px] font-extrabold cursor-pointer";
+      btn.textContent = "📸 Foto & Varian";
+      btn.onclick = () => window.fnbActions.openMenuMediaAndDivisionModal(prod.id);
+      actionCell.appendChild(btn);
     });
   }
 
-  function hookCorePosFunctions() {
-    if (typeof window.switchTab === "function" && !window.switchTab._fnbHooked) {
-      const origSwitchTab = window.switchTab;
-      window.switchTab = function (tabId) {
-        if (tabId === "fnb_tables" || tabId === "fnb_kds" || tabId === "crm_members") {
-          try {
-            if (typeof activeTab !== "undefined") activeTab = tabId;
-          } catch (e) {}
-          window.activeTab = tabId;
+  function showWhatsAppReceiptQuickModal(tx, memberObj, earnedPts, usedPts) {
+    if (!tx || typeof openModal !== "function") return;
+    const st = getCoreAppState();
+    const storeName = st?.config?.storeName || "Artur POS";
+    const lines = [
+      `*${storeName}*`,
+      `No: ${tx.invoice || tx.id}`,
+      `Tgl: ${new Date(tx.date || Date.now()).toLocaleString("id-ID")}`,
+      `------------------------`,
+      ...(tx.items || []).map((i) => `${i.name} x${i.qty} = ${formatRupiah(i.price * i.qty)}`),
+      `------------------------`,
+      `*TOTAL: ${formatRupiah(tx.total)}*`,
+      memberObj ? `Member: ${memberObj.name} (+${earnedPts} Poin | Saldo: ${memberObj.points} Poin)` : ""
+    ]
+      .filter(Boolean)
+      .join("\n");
 
-          const titleEl = document.getElementById("page-title") || document.querySelector("header h2, header h1");
-          if (titleEl) {
-            titleEl.textContent =
-              tabId === "fnb_tables"
-                ? "Denah Meja & Open Bill"
-                : tabId === "fnb_kds"
-                ? "Kitchen Display System (KDS)"
-                : "CRM Loyalty Member & Poin";
+    const waUrl = `https://wa.me/${String(memberObj?.phone || "").replace(/[^0-9]/g, "")}?text=${encodeURIComponent(
+      lines
+    )}`;
+
+    openModal(
+      `
+      <div class="p-6 space-y-4 text-xs">
+        <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+          <h3 class="text-base font-black text-emerald-500">✅ Pembayaran Berhasil</h3>
+          <button type="button" onclick="closeModal()" class="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
+        </div>
+        <div class="p-3.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 space-y-1">
+          <div class="flex justify-between"><span>Invoice:</span><b class="font-mono">${escapeHtml(tx.invoice || tx.id)}</b></div>
+          <div class="flex justify-between"><span>Total Bayar:</span><b class="text-sm text-emerald-500">${formatRupiah(tx.total)}</b></div>
+          ${
+            memberObj
+              ? `<div class="flex justify-between text-amber-500 font-bold"><span>Poin Loyalty (${escapeHtml(memberObj.name)}):</span><span>+${earnedPts} Poin (Sisa: ${memberObj.points})</span></div>`
+              : ""
           }
+        </div>
+        <div class="flex justify-end gap-2">
+          <a href="${waUrl}" target="_blank" rel="noopener" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold">📲 Kirim Struk WhatsApp</a>
+          <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold">Selesai</button>
+        </div>
+      </div>
+    `,
+      "max-w-md"
+    );
+  }
 
-          document.querySelectorAll("#sidebar-nav button").forEach((b) => {
-            if (!b.hasAttribute("data-fnb-tab")) {
-              b.classList.remove("bg-cyanbrand-500", "text-navy-950");
-              b.classList.add("text-slate-300");
-            }
-          });
-          updateSidebarBadges();
+  // ==========================================================================
+  // 8. HALAMAN DENAH MEJA & OPEN BILL
+  // ==========================================================================
+  function renderFnbTablesView() {
+    const container = document.getElementById("module-container");
+    if (!container) return;
 
-          const container = document.getElementById("module-container");
-          if (tabId === "fnb_tables") renderTablesView(container);
-          else if (tabId === "fnb_kds") renderKdsView(container);
-          else if (tabId === "crm_members") renderCrmMembersView(container);
+    const tables = fnbState.tables;
+    const openBills = fnbState.openBills.filter((b) => b.status === "OPEN");
 
-          if (typeof safeIcons === "function") safeIcons();
-          return;
+    container.innerHTML = `
+      <div class="space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-xl font-black tracking-tight">🪑 Denah Meja, Open Bill &amp; QR Self-Order</h2>
+            <p class="text-xs text-slate-400">Kelola meja dine-in, cetak QR menu meja, gabung meja, atau split bill pembayaran.</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" onclick="window.fnbActions.openAddTableModal()" class="px-3.5 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 text-xs font-extrabold shadow cursor-pointer">
+              + Tambah Meja
+            </button>
+            <button type="button" onclick="pullFnbFromCloud()" class="px-3.5 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-extrabold cursor-pointer">
+              🔄 Refresh Cloud
+            </button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+          ${tables
+            .map((tbl) => {
+              const bill = openBills.find((b) => b.id === tbl.active_bill_id || b.table_number === tbl.table_number);
+              const isCalling = tbl.status === "MENUNGGU_BILL";
+              const isOccupied = Boolean(bill) || tbl.status !== "KOSONG";
+              const cardBorder = isCalling
+                ? "border-rose-500 bg-rose-500/10 animate-pulse"
+                : isOccupied
+                ? "border-amber-500/60 bg-amber-500/5"
+                : "border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70";
+
+              return `
+                <div class="rounded-2xl border-2 ${cardBorder} p-4 flex flex-col justify-between gap-3 shadow-xs">
+                  <div>
+                    <div class="flex items-center justify-between">
+                      <span class="text-lg font-black">Meja ${escapeHtml(tbl.table_number)}</span>
+                      <span class="px-2.5 py-0.5 rounded-full text-[10px] font-black ${
+                        isCalling
+                          ? "bg-rose-500 text-white"
+                          : isOccupied
+                          ? "bg-amber-500 text-navy-950"
+                          : "bg-emerald-500/20 text-emerald-500"
+                      }">
+                        ${isCalling ? "🔔 PANGGIL / BILL" : isOccupied ? "TERISI" : "KOSONG"}
+                      </span>
+                    </div>
+                    <div class="text-[11px] text-slate-400 mt-0.5">${escapeHtml(tbl.area_name || "Indoor AC")} • Kapasitas ${
+                tbl.capacity || 4
+              } org</div>
+                    ${
+                      bill
+                        ? `
+                      <div class="mt-3 p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 text-xs space-y-1">
+                        <div class="flex justify-between font-bold">
+                          <span>${escapeHtml(bill.customer_name || "Tamu")}</span>
+                          <span>${(bill.items_json || []).reduce((s, x) => s + Number(x.qty || 1), 0)} item</span>
+                        </div>
+                        <div class="text-sm font-black text-amber-500">${formatRupiah(bill.grand_total || bill.subtotal)}</div>
+                      </div>
+                    `
+                        : `<div class="mt-3 py-4 text-center text-[11px] text-slate-400 italic">Meja siap menerima tamu</div>`
+                    }
+                  </div>
+
+                  <div class="grid grid-cols-2 gap-1.5 pt-1 text-[11px] font-extrabold">
+                    ${
+                      bill
+                        ? `<button type="button" onclick="window.fnbActions.loadBillToPosCheckout('${bill.id}')" class="col-span-2 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer">💳 Bayar / Tambah Order</button>`
+                        : `<button type="button" onclick="window.fnbActions.openNewBillForTable('${tbl.id}')" class="col-span-2 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 cursor-pointer">+ Buka Bill Meja</button>`
+                    }
+                    <button type="button" onclick="window.fnbActions.openTableQrModal('${tbl.table_number}')" class="py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 cursor-pointer">
+                      📱 QR Menu
+                    </button>
+                    ${
+                      isCalling
+                        ? `<button type="button" onclick="window.fnbActions.clearTableCallStatus('${tbl.id}')" class="py-1.5 rounded-xl bg-rose-500 text-white cursor-pointer">✓ Selesai Panggil</button>`
+                        : `<button type="button" onclick="window.fnbActions.deleteTable('${tbl.id}')" class="py-1.5 rounded-xl bg-rose-500/10 text-rose-500 hover:bg-rose-500/20 cursor-pointer">Hapus</button>`
+                    }
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  // ==========================================================================
+  // 9. HALAMAN KITCHEN DISPLAY SYSTEM (KDS)
+  // ==========================================================================
+  function renderFnbKdsView() {
+    const container = document.getElementById("module-container");
+    if (!container) return;
+
+    const activeOrders = fnbState.kdsOrders.filter((o) => o.status !== "SELESAI");
+
+    container.innerHTML = `
+      <div class="space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-xl font-black tracking-tight">👨‍🍳 Kitchen &amp; Barista Display System (KDS)</h2>
+            <p class="text-xs text-slate-400">Antrean pesanan olahan real-time (otomatis memisahkan barang ritel saat mode Hybrid).</p>
+          </div>
+          <button type="button" onclick="pullFnbFromCloud()" class="px-3.5 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 text-xs font-extrabold cursor-pointer">
+            🔄 Sinkronkan Antrean KDS
+          </button>
+        </div>
+
+        ${
+          activeOrders.length === 0
+            ? `<div class="p-12 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 text-center text-slate-400 text-sm font-bold">Belum ada antrean pesanan dapur / barista saat ini.</div>`
+            : `<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                ${activeOrders
+                  .map((ord) => {
+                    const elapsedMin = Math.max(
+                      0,
+                      Math.floor((Date.now() - new Date(ord.created_at || Date.now()).getTime()) / 60000)
+                    );
+                    const isLate = elapsedMin >= Number(ord.target_minutes || 12);
+                    return `
+                      <div class="rounded-2xl border-2 ${
+                        isLate
+                          ? "border-rose-500 bg-rose-500/5"
+                          : ord.status === "DIMASAK"
+                          ? "border-amber-500 bg-amber-500/5"
+                          : "border-cyan-500/50 bg-white dark:bg-slate-900"
+                      } p-4 flex flex-col justify-between gap-3">
+                        <div>
+                          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2">
+                            <div>
+                              <span class="px-2 py-0.5 rounded-md bg-navy-900 text-cyanbrand-400 text-[10px] font-black">${escapeHtml(
+                                ord.station || "KITCHEN"
+                              )}</span>
+                              <span class="ml-1.5 font-black text-sm">Meja ${escapeHtml(ord.table_number)}</span>
+                            </div>
+                            <span class="text-xs font-black ${isLate ? "text-rose-500" : "text-slate-400"}">⏱ ${elapsedMin} mnt</span>
+                          </div>
+                          ${
+                            ord.notes
+                              ? `<div class="mt-2 px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[11px] font-bold">📝 ${escapeHtml(
+                                  ord.notes
+                                )}</div>`
+                              : ""
+                          }
+                          <ul class="mt-3 space-y-2 text-xs">
+                            ${(ord.items_json || [])
+                              .map(
+                                (it) => `
+                                <li class="flex justify-between items-start border-b border-slate-100 dark:border-slate-800/60 pb-1.5">
+                                  <div>
+                                    <div class="font-extrabold">${escapeHtml(it.name)}</div>
+                                    ${
+                                      it.note || it.selectedModifiersText
+                                        ? `<div class="text-[11px] text-amber-500">${escapeHtml(
+                                            it.selectedModifiersText || it.note
+                                          )}</div>`
+                                        : ""
+                                    }
+                                  </div>
+                                  <span class="px-2 py-0.5 rounded-lg bg-slate-200 dark:bg-slate-800 font-black">x${it.qty}</span>
+                                </li>
+                              `
+                              )
+                              .join("")}
+                          </ul>
+                        </div>
+
+                        <div class="grid grid-cols-2 gap-2 pt-2 text-xs font-extrabold">
+                          ${
+                            ord.status === "ANTRI"
+                              ? `<button type="button" onclick="window.fnbActions.updateKdsStatus('${ord.id}', 'DIMASAK')" class="col-span-2 py-2 rounded-xl bg-amber-500 text-navy-950 cursor-pointer">🔥 Mulai Proses / Masak</button>`
+                              : `<button type="button" onclick="window.fnbActions.updateKdsStatus('${ord.id}', 'SELESAI')" class="col-span-2 py-2 rounded-xl bg-emerald-600 text-white cursor-pointer">✅ Selesai &amp; Sajikan</button>`
+                          }
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join("")}
+              </div>`
         }
+      </div>
+    `;
+  }
 
-        const res = origSwitchTab.apply(this, arguments);
-        updateSidebarBadges();
-        setTimeout(() => {
-          if (tabId === "pos") injectPosFnbActionBar();
-          if (tabId === "products") injectMenuSetupButtonsToProducts();
-        }, 60);
-        return res;
-      };
-      window.switchTab._fnbHooked = true;
+  function startKdsLiveTimer() {
+    if (fnbState.kdsTimerInterval) clearInterval(fnbState.kdsTimerInterval);
+    fnbState.kdsTimerInterval = setInterval(() => {
+      if (getActiveTabName() === "fnb_kds") {
+        renderFnbKdsView();
+      }
+    }, 15000);
+  }
+
+  // ==========================================================================
+  // 10. HALAMAN CRM LOYALTY & POIN MEMBER
+  // ==========================================================================
+  function renderCrmMembersView() {
+    const container = document.getElementById("module-container");
+    if (!container) return;
+    const st = getCoreAppState();
+    const members = st?.members || [];
+
+    container.innerHTML = `
+      <div class="space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-xl font-black tracking-tight">👑 CRM Member &amp; Poin Loyalty</h2>
+            <p class="text-xs text-slate-400">Kelola data pelanggan setia, akumulasi poin belanja, dan riwayat kunjungan.</p>
+          </div>
+          <button type="button" onclick="window.fnbActions.openAddMemberModal()" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 text-xs font-extrabold shadow cursor-pointer">
+            + Daftar Member Baru
+          </button>
+        </div>
+
+        <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-100 dark:bg-slate-800/80 text-[11px] uppercase font-black">
+              <tr>
+                <th class="p-3">Nama Pelanggan</th>
+                <th class="p-3">No. WhatsApp</th>
+                <th class="p-3">Tier</th>
+                <th class="p-3 text-right">Saldo Poin</th>
+                <th class="p-3 text-right">Total Belanja</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+              ${
+                members.length === 0
+                  ? `<tr><td colspan="5" class="p-8 text-center text-slate-400">Belum ada data member terdaftar.</td></tr>`
+                  : members
+                      .map(
+                        (m) => `
+                      <tr>
+                        <td class="p-3 font-extrabold">${escapeHtml(m.name)}</td>
+                        <td class="p-3 font-mono">${escapeHtml(m.phone || "-")}</td>
+                        <td class="p-3"><span class="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-500 font-black text-[10px]">${escapeHtml(
+                          m.tier || "SILVER"
+                        )}</span></td>
+                        <td class="p-3 text-right font-black text-cyan-500">${Number(m.points || 0).toLocaleString("id-ID")} pts</td>
+                        <td class="p-3 text-right font-bold">${formatRupiah(m.totalSpent || 0)}</td>
+                      </tr>
+                    `
+                      )
+                      .join("")
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  // ==========================================================================
+  // 11. DIGITAL SELF-ORDER QR MENU (CUSTOMER VIEW + PRINT QR CARD)
+  // ==========================================================================
+  function launchCustomerQrOrderScreen() {
+    const params = new URLSearchParams(window.location.search);
+    const qrTable = params.get("qr_table");
+    if (!qrTable) return;
+
+    const qrTenant = (params.get("tenant") || getFnbTenantId()).trim().toUpperCase().replace(/^TENANT_/, "");
+    const st = getCoreAppState();
+    const products = st?.products || [];
+    const storeName = st?.config?.storeName || "Artur POS Cafe & Minimarket";
+
+    let qrCart = [];
+    let searchKeyword = "";
+
+    document.body.innerHTML = `
+      <div class="min-h-screen bg-slate-950 text-slate-100 pb-28">
+        <header class="sticky top-0 z-30 bg-slate-900/95 backdrop-blur border-b border-slate-800 px-4 py-3.5">
+          <div class="max-w-2xl mx-auto flex items-center justify-between gap-2">
+            <div>
+              <div class="text-[11px] font-bold text-cyan-400 uppercase tracking-wider">${escapeHtml(storeName)}</div>
+              <h1 class="text-lg font-black">📱 Self-Order • Meja ${escapeHtml(qrTable)}</h1>
+            </div>
+            <button type="button" id="btn-qr-call-waiter" class="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black shadow cursor-pointer">
+              🔔 Panggil / Minta Bill
+            </button>
+          </div>
+          <div class="max-w-2xl mx-auto mt-3">
+            <input type="text" id="qr-search-input" placeholder="Cari menu favorit Anda..." class="w-full px-3.5 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-sm text-white placeholder-slate-400 focus:outline-none focus:border-cyan-400" />
+          </div>
+        </header>
+
+        <main id="qr-menu-grid-container" class="max-w-2xl mx-auto p-4 grid grid-cols-1 sm:grid-cols-2 gap-3"></main>
+
+        <div id="qr-bottom-cart-bar" class="fixed bottom-0 inset-x-0 bg-slate-900 border-t border-slate-800 p-3.5 z-40">
+          <div class="max-w-2xl mx-auto flex items-center justify-between gap-3">
+            <div>
+              <div class="text-[11px] text-slate-400">Total Pesanan Anda</div>
+              <div id="qr-cart-total-label" class="text-base font-black text-amber-400">Rp 0 (0 item)</div>
+            </div>
+            <button type="button" id="btn-qr-submit-order" class="px-5 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs shadow-lg cursor-pointer">
+              🚀 Kirim Pesanan ke Dapur
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const gridContainer = document.getElementById("qr-menu-grid-container");
+    const searchInput = document.getElementById("qr-search-input");
+    const totalLabel = document.getElementById("qr-cart-total-label");
+
+    function updateCartSummary() {
+      const qtyTotal = qrCart.reduce((s, x) => s + x.qty, 0);
+      const rpTotal = qrCart.reduce((s, x) => s + x.price * x.qty, 0);
+      if (totalLabel) totalLabel.textContent = `${formatRupiah(rpTotal)} (${qtyTotal} item)`;
     }
 
-    if (typeof window.renderCurrentModule === "function" && !window.renderCurrentModule._fnbHooked) {
-      const origRender = window.renderCurrentModule;
-      window.renderCurrentModule = function () {
-        const cur = getActiveTabName();
-        if (cur === "fnb_tables") {
-          renderTablesView();
-          if (typeof safeIcons === "function") safeIcons();
-          return;
-        }
-        if (cur === "fnb_kds") {
-          renderKdsView();
-          if (typeof safeIcons === "function") safeIcons();
-          return;
-        }
-        if (cur === "crm_members") {
-          renderCrmMembersView();
-          if (typeof safeIcons === "function") safeIcons();
-          return;
-        }
+    function renderQrProductsGrid() {
+      if (!gridContainer) return;
+      const filtered = products.filter((p) => {
+        if (!searchKeyword) return true;
+        return (
+          String(p.name || "").toLowerCase().includes(searchKeyword) ||
+          String(p.category || "").toLowerCase().includes(searchKeyword)
+        );
+      });
 
-        const res = origRender.apply(this, arguments);
-        setTimeout(() => {
-          if (cur === "pos") injectPosFnbActionBar();
-          if (cur === "products") injectMenuSetupButtonsToProducts();
-        }, 50);
-        return res;
-      };
-      window.renderCurrentModule._fnbHooked = true;
+      gridContainer.innerHTML = filtered
+        .map((p) => {
+          const inCart = qrCart.find((c) => c.id === p.id);
+          const qty = inCart ? inCart.qty : 0;
+          return `
+            <div class="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 flex flex-col justify-between gap-3">
+              <div class="flex gap-3">
+                ${
+                  p.imageUrl
+                    ? `<img src="${escapeHtml(p.imageUrl)}" class="w-16 h-16 rounded-xl object-cover shrink-0 bg-slate-800" />`
+                    : `<div class="w-16 h-16 rounded-xl bg-slate-800 flex items-center justify-center text-2xl shrink-0">🍽️</div>`
+                }
+                <div class="min-w-0">
+                  <div class="font-extrabold text-sm truncate">${escapeHtml(p.name)}</div>
+                  <div class="text-[11px] text-slate-400 line-clamp-2 mt-0.5">${escapeHtml(p.description || p.category || "")}</div>
+                  <div class="text-sm font-black text-cyan-400 mt-1">${formatRupiah(p.price)}</div>
+                </div>
+              </div>
+              <div class="flex items-center justify-end gap-2">
+                ${
+                  qty > 0
+                    ? `<button type="button" data-dec="${p.id}" class="w-8 h-8 rounded-lg bg-slate-800 font-black text-base cursor-pointer">-</button>
+                       <span class="font-black text-sm px-2">${qty}</span>`
+                    : ""
+                }
+                <button type="button" data-inc="${p.id}" class="px-3.5 py-1.5 rounded-xl bg-cyan-500 text-slate-950 font-black text-xs cursor-pointer">
+                  + Tambah
+                </button>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+      gridContainer.querySelectorAll("[data-inc]").forEach((btn) => {
+        btn.onclick = () => {
+          const prod = products.find((x) => String(x.id) === String(btn.getAttribute("data-inc")));
+          if (!prod) return;
+          const existing = qrCart.find((c) => c.id === prod.id);
+          if (existing) existing.qty += 1;
+          else qrCart.push({ id: prod.id, productId: prod.id, name: prod.name, price: Number(prod.price || 0), qty: 1 });
+          updateCartSummary();
+          renderQrProductsGrid();
+        };
+      });
+
+      gridContainer.querySelectorAll("[data-dec]").forEach((btn) => {
+        btn.onclick = () => {
+          const id = btn.getAttribute("data-dec");
+          const idx = qrCart.findIndex((c) => String(c.id) === String(id));
+          if (idx >= 0) {
+            qrCart[idx].qty -= 1;
+            if (qrCart[idx].qty <= 0) qrCart.splice(idx, 1);
+          }
+          updateCartSummary();
+          renderQrProductsGrid();
+        };
+      });
     }
 
-    if (typeof window.addToCart === "function" && !window.addToCart._fnbHooked) {
-      const origAddToCart = window.addToCart;
-      window.addToCart = function (productId) {
-        const st = getCoreAppState();
-        const prod = (st?.products || []).find((p) => String(p.id) === String(productId));
-        if (prod && Array.isArray(prod.modifiers) && prod.modifiers.length > 0) {
-          openModifierSelectionModal(prod);
-          return;
+    if (searchInput) {
+      searchInput.addEventListener("input", (e) => {
+        searchKeyword = String(e.target.value || "").trim().toLowerCase();
+        renderQrProductsGrid();
+      });
+    }
+
+    const callBtn = document.getElementById("btn-qr-call-waiter");
+    if (callBtn) {
+      callBtn.onclick = async () => {
+        const sb = getSupaClient();
+        if (!sb) return;
+        callBtn.disabled = true;
+        callBtn.textContent = "⏳ Memanggil Pelayan...";
+        const now = new Date().toISOString();
+        const tblId = `${qrTenant}-TBL-${String(qrTable).padStart(2, "0")}`;
+        await sb.from("artur_tables").upsert(
+          {
+            id: tblId,
+            tenant_id: qrTenant,
+            table_number: String(qrTable),
+            status: "MENUNGGU_BILL",
+            updated_at: now
+          },
+          { onConflict: "id" }
+        );
+        callBtn.textContent = "✅ Pelayan Sudah Dipanggil!";
+        setTimeout(() => {
+          callBtn.disabled = false;
+          callBtn.textContent = "🔔 Panggil / Minta Bill";
+        }, 5000);
+      };
+    }
+
+    const submitBtn = document.getElementById("btn-qr-submit-order");
+    if (submitBtn) {
+      submitBtn.onclick = async () => {
+        if (!qrCart.length) return;
+        const sb = getSupaClient();
+        if (!sb) return;
+        submitBtn.disabled = true;
+        submitBtn.textContent = "⏳ Mengirim ke Dapur...";
+
+        const now = new Date().toISOString();
+        const billId = `BILL-QR-${Date.now()}`;
+        const subtotal = qrCart.reduce((s, x) => s + x.price * x.qty, 0);
+
+        await sb.from("artur_open_bills").upsert(
+          {
+            id: billId,
+            tenant_id: qrTenant,
+            table_id: `${qrTenant}-TBL-${String(qrTable).padStart(2, "0")}`,
+            table_number: String(qrTable),
+            customer_name: `Tamu QR Meja ${qrTable}`,
+            status: "OPEN",
+            source: "QR_SELF_ORDER",
+            has_unread_qr_order: true,
+            items_json: qrCart,
+            subtotal,
+            grand_total: subtotal,
+            opened_at: now,
+            updated_at: now
+          },
+          { onConflict: "id" }
+        );
+
+        const kdsTickets = createMultiStationKdsTickets({
+          tenantId: qrTenant,
+          billId,
+          tableNumber: String(qrTable),
+          orderType: "QR_ORDER",
+          items: qrCart,
+          notes: `Self-Order QR Meja ${qrTable}`,
+          now
+        });
+        if (kdsTickets.length > 0) {
+          await sb.from("artur_kds_orders").upsert(kdsTickets, { onConflict: "id" });
         }
-        const res = origAddToCart.apply(this, arguments);
-        if (applyWholesalePricingToCart()) {
+
+        qrCart = [];
+        updateCartSummary();
+        renderQrProductsGrid();
+        submitBtn.disabled = false;
+        submitBtn.textContent = "✅ Pesanan Terkirim ke Dapur!";
+        setTimeout(() => {
+          submitBtn.textContent = "🚀 Kirim Pesanan ke Dapur";
+        }, 4000);
+      };
+    }
+
+    renderQrProductsGrid();
+  }
+
+  // ==========================================================================
+  // 12. AKSI INTERAKTIF GLOBAL (window.fnbActions)
+  // ==========================================================================
+  window.fnbActions = {
+    acknowledgeAlertAndOpenTable(tableNumber, billId) {
+      document.getElementById("fnb-floating-alert-banner")?.remove();
+      const tbl = fnbState.tables.find((t) => String(t.table_number) === String(tableNumber));
+      if (tbl && tbl.status === "MENUNGGU_BILL") {
+        tbl.status = billId ? "TERISI" : "KOSONG";
+        tbl.updated_at = new Date().toISOString();
+        syncTablesToCloud([tbl]);
+      }
+      if (billId) {
+        const bill = fnbState.openBills.find((b) => b.id === billId);
+        if (bill) {
+          bill.has_unread_qr_order = false;
+          syncFnbToCloud(bill, null);
+        }
+      }
+      saveFnbLocalCache();
+      switchToCustomFnbTab("fnb_tables");
+    },
+
+    openAddTableModal() {
+      if (typeof openModal !== "function") return;
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black">+ Tambah Meja Baru</h3>
+            <button type="button" onclick="closeModal()" class="p-1 rounded-lg">✕</button>
+          </div>
+          <div class="space-y-3">
+            <div>
+              <label class="font-bold block mb-1">Nomor / Nama Meja</label>
+              <input id="inp-new-table-num" type="text" placeholder="Contoh: 07 atau VIP-1" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Area / Zona</label>
+              <input id="inp-new-table-area" type="text" value="Indoor AC" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Kapasitas Kursi</label>
+              <input id="inp-new-table-cap" type="number" value="4" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="window.fnbActions.saveNewTable()" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">Simpan Meja</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    saveNewTable() {
+      const num = document.getElementById("inp-new-table-num")?.value.trim();
+      if (!num) return;
+      const area = document.getElementById("inp-new-table-area")?.value.trim() || "Indoor AC";
+      const cap = Number(document.getElementById("inp-new-table-cap")?.value || 4);
+      const tenant = getFnbTenantId();
+      const newTbl = {
+        id: `${tenant}-TBL-${num}-${Date.now()}`,
+        tenant_id: tenant,
+        table_number: num,
+        area_name: area,
+        capacity: cap,
+        status: "KOSONG",
+        active_bill_id: null,
+        updated_at: new Date().toISOString()
+      };
+      fnbState.tables.push(newTbl);
+      saveFnbLocalCache();
+      syncTablesToCloud([newTbl]);
+      if (typeof closeModal === "function") closeModal();
+      renderFnbTablesView();
+    },
+
+    deleteTable(tableId) {
+      fnbState.tables = fnbState.tables.filter((t) => t.id !== tableId);
+      saveFnbLocalCache();
+      const sb = getSupaClient();
+      if (sb) sb.from("artur_tables").delete().eq("id", tableId).then(() => {}).catch(() => {});
+      renderFnbTablesView();
+    },
+
+    clearTableCallStatus(tableId) {
+      const tbl = fnbState.tables.find((t) => t.id === tableId);
+      if (!tbl) return;
+      tbl.status = tbl.active_bill_id ? "TERISI" : "KOSONG";
+      tbl.updated_at = new Date().toISOString();
+      saveFnbLocalCache();
+      syncTablesToCloud([tbl]);
+      renderFnbTablesView();
+    },
+
+    openNewBillForTable(tableId) {
+      const tbl = fnbState.tables.find((t) => t.id === tableId);
+      if (!tbl) return;
+      const tenant = getFnbTenantId();
+      const now = new Date().toISOString();
+      const billId = `BILL-${Date.now()}`;
+      const newBill = {
+        id: billId,
+        tenant_id: tenant,
+        table_id: tbl.id,
+        table_number: tbl.table_number,
+        customer_name: `Meja ${tbl.table_number}`,
+        status: "OPEN",
+        source: "POS",
+        items_json: [],
+        subtotal: 0,
+        grand_total: 0,
+        opened_at: now,
+        updated_at: now
+      };
+      tbl.status = "TERISI";
+      tbl.active_bill_id = billId;
+      tbl.updated_at = now;
+
+      fnbState.openBills.push(newBill);
+      fnbState.activeBillIdForPos = billId;
+      saveFnbLocalCache();
+      syncFnbToCloud(newBill, null);
+      updateSidebarBadges();
+
+      if (typeof switchModule === "function") {
+        switchModule("pos");
+      }
+      if (typeof showToast === "function") {
+        showToast(`Meja ${tbl.table_number} aktif! Silakan pilih menu lalu klik Simpan Meja atau Bayar.`, "info");
+      }
+    },
+
+    openSaveToTableModal() {
+      const currentCart = typeof cart !== "undefined" ? cart : window.cart || [];
+      if (!currentCart.length) {
+        if (typeof showToast === "function") showToast("Keranjang masih kosong!", "warning");
+        return;
+      }
+
+      if (typeof openModal !== "function") return;
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black">🍽️ Simpan Pesanan ke Meja (Open Bill &amp; KDS)</h3>
+            <button type="button" onclick="closeModal()" class="p-1 rounded-lg">✕</button>
+          </div>
+          <div class="grid grid-cols-3 gap-2 max-h-60 overflow-y-auto">
+            ${fnbState.tables
+              .map(
+                (t) => `
+              <button type="button" onclick="window.fnbActions.commitCartToTable('${t.id}')" class="p-3 rounded-xl border border-slate-300 dark:border-slate-700 hover:border-amber-500 text-center font-black cursor-pointer">
+                <div>Meja ${escapeHtml(t.table_number)}</div>
+                <div class="text-[10px] font-normal text-slate-400">${escapeHtml(t.status)}</div>
+              </button>
+            `
+              )
+              .join("")}
+          </div>
+        </div>
+      `,
+        "max-w-md"
+      );
+    },
+
+    commitCartToTable(tableId) {
+      const tbl = fnbState.tables.find((t) => t.id === tableId);
+      const currentCart = typeof cart !== "undefined" ? cart : window.cart || [];
+      if (!tbl || !currentCart.length) return;
+
+      const tenant = getFnbTenantId();
+      const now = new Date().toISOString();
+      let bill = fnbState.openBills.find((b) => b.id === tbl.active_bill_id && b.status === "OPEN");
+
+      if (!bill) {
+        bill = {
+          id: `BILL-${Date.now()}`,
+          tenant_id: tenant,
+          table_id: tbl.id,
+          table_number: tbl.table_number,
+          customer_name: `Meja ${tbl.table_number}`,
+          status: "OPEN",
+          source: "POS",
+          items_json: [],
+          subtotal: 0,
+          grand_total: 0,
+          opened_at: now,
+          updated_at: now
+        };
+        fnbState.openBills.push(bill);
+      }
+
+      const clonedItems = JSON.parse(JSON.stringify(currentCart));
+      bill.items_json = [...(bill.items_json || []), ...clonedItems];
+      bill.subtotal = bill.items_json.reduce((s, x) => s + Number(x.price || 0) * Number(x.qty || 1), 0);
+      bill.grand_total = bill.subtotal;
+      bill.updated_at = now;
+
+      tbl.status = "TERISI";
+      tbl.active_bill_id = bill.id;
+      tbl.updated_at = now;
+
+      const kdsTickets = createMultiStationKdsTickets({
+        tenantId: tenant,
+        billId: bill.id,
+        tableNumber: tbl.table_number,
+        orderType: "DINE_IN",
+        items: clonedItems,
+        notes: `Meja ${tbl.table_number}`,
+        now
+      });
+      kdsTickets.forEach((tkt) => fnbState.kdsOrders.unshift(tkt));
+
+      // Kosongkan keranjang kasir setelah masuk Open Bill meja
+      if (typeof cart !== "undefined") cart.length = 0;
+      if (Array.isArray(window.cart)) window.cart.length = 0;
+      fnbState.activeBillIdForPos = null;
+
+      saveFnbLocalCache();
+      syncFnbToCloud(bill, kdsTickets[0] || null);
+      if (kdsTickets.length > 1) {
+        const sb = getSupaClient();
+        if (sb) sb.from("artur_kds_orders").upsert(kdsTickets, { onConflict: "id" }).then(() => {}).catch(() => {});
+      }
+
+      updateSidebarBadges();
+      if (typeof closeModal === "function") closeModal();
+      rerenderPosScreen();
+      if (typeof showToast === "function") {
+        showToast(`Pesanan tersimpan di Meja ${tbl.table_number} & dikirim ke KDS!`, "success");
+      }
+    },
+
+    loadBillToPosCheckout(billId) {
+      const bill = fnbState.openBills.find((b) => b.id === billId);
+      if (!bill) return;
+
+      const items = JSON.parse(JSON.stringify(bill.items_json || []));
+      if (typeof cart !== "undefined") {
+        cart.length = 0;
+        items.forEach((i) => cart.push(i));
+      }
+      if (Array.isArray(window.cart)) {
+        window.cart.length = 0;
+        items.forEach((i) => window.cart.push(i));
+      }
+
+      fnbState.activeBillIdForPos = bill.id;
+      if (typeof switchModule === "function") {
+        switchModule("pos");
+      }
+      rerenderPosScreen();
+      if (typeof showToast === "function") {
+        showToast(`Open Bill Meja ${bill.table_number} dimuat ke kasir!`, "info");
+      }
+    },
+
+    sendCurrentCartToKdsOnly() {
+      const currentCart = typeof cart !== "undefined" ? cart : window.cart || [];
+      if (!currentCart.length) {
+        if (typeof showToast === "function") showToast("Keranjang masih kosong!", "warning");
+        return;
+      }
+      const now = new Date().toISOString();
+      const tenantId = getFnbTenantId();
+      const tickets = createMultiStationKdsTickets({
+        tenantId,
+        billId: fnbState.activeBillIdForPos || `POS-${Date.now()}`,
+        tableNumber: "COUNTER / TAKE-AWAY",
+        orderType: "TAKE_AWAY",
+        items: currentCart,
+        notes: "Pesanan Langsung Kasir",
+        now
+      });
+      if (!tickets.length) {
+        if (typeof showToast === "function") {
+          showToast("Tidak ada item F&B olahan di keranjang (item ritel tidak dikirim ke KDS).", "info");
+        }
+        return;
+      }
+      tickets.forEach((t) => fnbState.kdsOrders.unshift(t));
+      saveFnbLocalCache();
+      const sb = getSupaClient();
+      if (sb) sb.from("artur_kds_orders").upsert(tickets, { onConflict: "id" }).then(() => {}).catch(() => {});
+      updateSidebarBadges();
+      if (typeof showToast === "function") {
+        showToast(`${tickets.length} tiket KDS berhasil dikirim ke Dapur/Barista!`, "success");
+      }
+    },
+
+    updateKdsStatus(kdsId, nextStatus) {
+      const ord = fnbState.kdsOrders.find((o) => o.id === kdsId);
+      if (!ord) return;
+      ord.status = nextStatus;
+      if (nextStatus === "DIMASAK") ord.started_at = new Date().toISOString();
+      if (nextStatus === "SELESAI") ord.completed_at = new Date().toISOString();
+
+      saveFnbLocalCache();
+      const sb = getSupaClient();
+      if (sb) sb.from("artur_kds_orders").upsert(ord, { onConflict: "id" }).then(() => {}).catch(() => {});
+      updateSidebarBadges();
+      renderFnbKdsView();
+    },
+
+    openTableQrModal(tableNumber) {
+      if (typeof openModal !== "function") return;
+      const tenant = getFnbTenantId();
+      const baseUrl = window.location.href.split("?")[0];
+      const qrTargetUrl = `${baseUrl}?qr_table=${encodeURIComponent(tableNumber)}&tenant=${encodeURIComponent(tenant)}`;
+      const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=320x320&margin=12&data=${encodeURIComponent(
+        qrTargetUrl
+      )}`;
+
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs text-center">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3 text-left">
+            <div>
+              <h3 class="text-base font-black">📱 QR Self-Order — Meja ${escapeHtml(tableNumber)}</h3>
+              <p class="text-[11px] text-slate-400">Scan kamera HP tamu untuk pesan langsung ke dapur</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg">✕</button>
+          </div>
+          <div class="p-4 rounded-2xl bg-white inline-block mx-auto shadow">
+            <img id="qr-preview-image" src="${qrImgUrl}" crossorigin="anonymous" alt="QR Meja ${escapeHtml(
+          tableNumber
+        )}" class="w-56 h-56 mx-auto" />
+          </div>
+          <div class="text-[11px] font-mono break-all text-slate-400 bg-slate-100 dark:bg-slate-800 p-2.5 rounded-xl">
+            ${escapeHtml(qrTargetUrl)}
+          </div>
+          <div class="flex flex-wrap justify-center gap-2 pt-1">
+            <button type="button" onclick="window.fnbActions.printTableQrCard('${escapeHtml(
+              tableNumber
+            )}', '${escapeHtml(qrImgUrl)}')" class="px-4 py-2.5 rounded-xl bg-amber-500 text-navy-950 font-black cursor-pointer">
+              🖨️ Cetak Kartu QR
+            </button>
+            <a href="${qrTargetUrl}" target="_blank" rel="noopener" class="px-4 py-2.5 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold">
+              🔗 Buka Simulasi HP Tamu
+            </a>
+          </div>
+        </div>
+      `,
+        "max-w-md"
+      );
+    },
+
+    printTableQrCard(tableNumber, qrImgUrl) {
+      const st = getCoreAppState();
+      const storeName = st?.config?.storeName || "Artur POS";
+      const printWin = window.open("", "_blank", "width=460,height=640");
+      if (!printWin) return;
+
+      printWin.document.write(`
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <title>Cetak QR Meja ${escapeHtml(tableNumber)}</title>
+          <style>
+            body { font-family: system-ui, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: #fff; }
+            .card { border: 3px solid #0f172a; border-radius: 24px; padding: 28px; text-align: center; width: 320px; }
+            .store { font-size: 13px; font-weight: 800; color: #0284c7; text-transform: uppercase; letter-spacing: 1px; }
+            .table { font-size: 28px; font-weight: 900; margin: 6px 0 16px; color: #0f172a; }
+            img { width: 240px; height: 240px; display: block; margin: 0 auto 16px; }
+            .hint { font-size: 12px; color: #475569; font-weight: 600; }
+          </style>
+        </head>
+        <body>
+          <div class="card">
+            <div class="store">${escapeHtml(storeName)}</div>
+            <div class="table">MEJA ${escapeHtml(tableNumber)}</div>
+            <img id="qr-print-img" src="${qrImgUrl}" />
+            <div class="hint">Scan QR Code dengan kamera HP Anda untuk melihat menu &amp; memesan langsung</div>
+          </div>
+          <script>
+            const img = document.getElementById('qr-print-img');
+            img.onload = function() { setTimeout(() => { window.print(); window.close(); }, 250); };
+            img.onerror = function() { window.print(); };
+          </script>
+        </body>
+        </html>
+      `);
+      printWin.document.close();
+    },
+
+    openAddMemberModal() {
+      if (typeof openModal !== "function") return;
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black">👑 Daftar Member Loyalty Baru</h3>
+            <button type="button" onclick="closeModal()" class="p-1 rounded-lg">✕</button>
+          </div>
+          <div class="space-y-3">
+            <div>
+              <label class="font-bold block mb-1">Nama Lengkap</label>
+              <input id="inp-crm-name" type="text" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">No. WhatsApp</label>
+              <input id="inp-crm-phone" type="text" placeholder="0812..." class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="window.fnbActions.saveNewMember()" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">Simpan Member</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    saveNewMember() {
+      const name = document.getElementById("inp-crm-name")?.value.trim();
+      const phone = document.getElementById("inp-crm-phone")?.value.trim();
+      if (!name) return;
+      const st = getCoreAppState();
+      if (!st) return;
+      if (!Array.isArray(st.members)) st.members = [];
+      st.members.unshift({
+        id: "MBR-" + Date.now(),
+        name,
+        phone,
+        tier: "SILVER",
+        points: 0,
+        totalSpent: 0,
+        visitCount: 0
+      });
+      persistCoreStateToCloud();
+      updateSidebarBadges();
+      if (typeof closeModal === "function") closeModal();
+      renderCrmMembersView();
+    },
+
+    openMenuMediaAndDivisionModal(productId) {
+      const st = getCoreAppState();
+      const prod = (st?.products || []).find((p) => String(p.id) === String(productId));
+      if (!prod || typeof openModal !== "function") return;
+
+      let pendingImageDataUrl = prod.imageUrl || "";
+
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <div>
+              <h3 class="text-base font-black">📸 Foto, Divisi Bisnis &amp; KDS Menu</h3>
+              <p class="text-[11px] text-slate-400">${escapeHtml(prod.name)}</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg">✕</button>
+          </div>
+
+          <div class="space-y-3">
+            <div>
+              <label class="font-bold block mb-1">URL Gambar Menu / Foto Produk</label>
+              <input id="input-menu-image-url" type="text" value="${escapeHtml(
+                prod.imageUrl || ""
+              )}" placeholder="https://..." class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Deskripsi Singkat Menu</label>
+              <textarea id="input-menu-description" rows="2" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">${escapeHtml(
+                prod.description || ""
+              )}</textarea>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <label class="text-[11px] font-extrabold text-slate-600 dark:text-slate-300">Divisi Bisnis:</label>
+                <select id="input-menu-item-division" class="px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-extrabold text-xs">
+                  <option value="RETAIL" ${resolveProductDivision(prod) === "RETAIL" ? "selected" : ""}>🛒 Ritel (Barang Jadi - Tanpa KDS)</option>
+                  <option value="FNB" ${resolveProductDivision(prod) === "FNB" ? "selected" : ""}>☕ F&amp;B Olahan (Resep BOM - Kirim ke KDS)</option>
+                </select>
+              </div>
+              <div class="flex items-center gap-2">
+                <label class="text-[11px] font-extrabold text-slate-600 dark:text-slate-300">Stasiun KDS:</label>
+                <select id="input-menu-kds-station" class="px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-extrabold text-xs">
+                  <option value="KITCHEN" ${(prod.kdsStation || "KITCHEN") === "KITCHEN" ? "selected" : ""}>🍳 Kitchen (Dapur Utama)</option>
+                  <option value="BAR" ${prod.kdsStation === "BAR" ? "selected" : ""}>🍹 Bar / Barista (Minuman)</option>
+                  <option value="PASTRY" ${prod.kdsStation === "PASTRY" ? "selected" : ""}>🥐 Pastry / Dessert</option>
+                </select>
+              </div>
+              <label class="inline-flex items-center gap-2 font-bold cursor-pointer">
+                <input type="checkbox" id="input-menu-best-seller" ${prod.isBestSeller ? "checked" : ""} class="accent-amber-500 w-4 h-4" />
+                <span>Favorit (Best Seller)</span>
+              </label>
+              <button type="button" id="btn-save-menu-media" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-navy-950 font-extrabold shadow cursor-pointer">Simpan Foto &amp; Info</button>
+            </div>
+          </div>
+        </div>
+      `,
+        "max-w-lg"
+      );
+
+      const urlInput = document.getElementById("input-menu-image-url");
+      if (urlInput) {
+        urlInput.oninput = (e) => {
+          pendingImageDataUrl = e.target.value.trim();
+        };
+      }
+
+      const saveMediaBtn = document.getElementById("btn-save-menu-media");
+      if (saveMediaBtn) {
+        saveMediaBtn.onclick = () => {
+          prod.imageUrl = pendingImageDataUrl;
+          prod.description = document.getElementById("input-menu-description")?.value.trim() || "";
+          prod.itemDivision = document.getElementById("input-menu-item-division")?.value || "RETAIL";
+          prod.kdsStation = document.getElementById("input-menu-kds-station")?.value || "KITCHEN";
+          prod.isBestSeller = Boolean(document.getElementById("input-menu-best-seller")?.checked);
+
+          persistCoreStateToCloud();
           rerenderPosScreen();
-        }
-        return res;
-      };
-      window.addToCart._fnbHooked = true;
+          if (typeof showToast === "function") {
+            showToast(`Pengaturan menu "${prod.name}" (${prod.itemDivision}) tersimpan!`, "success");
+          }
+          if (typeof closeModal === "function") closeModal();
+        };
+      }
     }
+  };
 
+  // ==========================================================================
+  // 13. HOOK CHECKOUT KASIR & DOM WATCHER + BOOTSTRAP
+  // ==========================================================================
+  function hookCorePosFunctions() {
     if (typeof window.completeCheckout === "function" && !window.completeCheckout._fnbHooked) {
       const origCheckout = window.completeCheckout;
       window.completeCheckout = function () {
@@ -1262,6 +2151,36 @@
           if (newTx && (updatedSt?.transactions || []).length > prevTxCount) {
             const loyaltyResult = processMemberLoyaltyOnCheckout(newTx);
             postFnbAccountingJournal(newTx);
+
+            const currentMode = getActiveBusinessMode();
+            if (!paidBillId && !hasSplitCtx && (currentMode === "HYBRID" || currentMode === "FNB")) {
+              const fnbOnlyItems = (newTx.items || []).filter((it) => resolveProductDivision(it) === "FNB");
+              if (fnbOnlyItems.length > 0) {
+                const now = new Date().toISOString();
+                const tenantId = getFnbTenantId();
+                const counterTickets = createMultiStationKdsTickets({
+                  tenantId,
+                  billId: newTx.id,
+                  tableNumber: newTx.invoice || "COUNTER",
+                  orderType: currentMode === "HYBRID" ? "HYBRID_COUNTER" : "TAKE_AWAY",
+                  items: fnbOnlyItems,
+                  notes: `Antrean Kasir: ${newTx.customerName || "Tamu"}`,
+                  now
+                });
+                if (counterTickets.length > 0) {
+                  counterTickets.forEach((tkt) => fnbState.kdsOrders.unshift(tkt));
+                  saveFnbLocalCache();
+                  const sb = getSupaClient();
+                  if (sb) {
+                    sb.from("artur_kds_orders").upsert(counterTickets, { onConflict: "id" }).then(() => {}).catch(() => {});
+                  }
+                  playFnbNotificationBell("ORDER");
+                  if (typeof showToast === "function") {
+                    showToast(`${fnbOnlyItems.length} item F&B otomatis dikirim ke KDS Barista/Dapur!`, "info");
+                  }
+                }
+              }
+            }
 
             if (hasSplitCtx) {
               finalizePartialSplitBillPayment();
@@ -1290,6 +2209,9 @@
       if (nav && !document.getElementById("nav-btn-fnb_tables")) {
         injectSidebarNavigation();
       }
+      if (!document.getElementById("artur-hybrid-mode-switcher")) {
+        injectHybridModeHeaderControl();
+      }
       const tab = getActiveTabName();
       if (tab === "pos" && !document.getElementById("fnb-pos-cart-bar")) {
         injectPosFnbActionBar();
@@ -1301,2664 +2223,49 @@
     observer.observe(document.body, { childList: true, subtree: true });
   }
 
-  function injectMenuSetupButtonsToProducts() {
-    const container = document.getElementById("module-container");
-    if (!container) return;
-    const st = getCoreAppState();
-    const products = st?.products || [];
-    if (!products.length) return;
-
-    container.querySelectorAll("tr").forEach((row) => {
-      if (row.querySelector(".btn-fnb-menu-setup")) return;
-      const rowText = row.textContent || "";
-      const matchedProd = products.find((p) => p.sku && rowText.includes(p.sku));
-      if (!matchedProd) return;
-
-      const actionCell = row.lastElementChild;
-      if (!actionCell) return;
-
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className =
-        "btn-fnb-menu-setup ml-1.5 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500 text-amber-700 dark:text-amber-300 hover:text-navy-950 text-[11px] font-extrabold transition";
-      btn.textContent = "📸 Foto & Varian";
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        window.openMenuMediaAndModifierModal(matchedProd.id);
-      };
-      actionCell.appendChild(btn);
-    });
-  }
-
-  function compressMenuImageFile(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = (ev) => {
-        const img = new Image();
-        img.onload = () => {
-          const maxDim = 480;
-          let w = img.width;
-          let h = img.height;
-          if (w > maxDim || h > maxDim) {
-            if (w > h) {
-              h = Math.round((h * maxDim) / w);
-              w = maxDim;
-            } else {
-              w = Math.round((w * maxDim) / h);
-              h = maxDim;
-            }
-          }
-          const canvas = document.createElement("canvas");
-          canvas.width = w;
-          canvas.height = h;
-          const ctx = canvas.getContext("2d");
-          ctx.drawImage(img, 0, 0, w, h);
-          resolve(canvas.toDataURL("image/jpeg", 0.76));
-        };
-        img.onerror = reject;
-        img.src = ev.target.result;
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
-  }
-
-  window.openMenuMediaAndModifierModal = function (productId) {
-    const st = getCoreAppState();
-    const prod = (st?.products || []).find((p) => p.id === productId);
-    if (!prod) return;
-    if (!Array.isArray(prod.modifiers)) prod.modifiers = [];
-    if (!Array.isArray(prod.wholesaleTiers)) prod.wholesaleTiers = [];
-
-    const rawMaterials = st?.rawMaterials || [];
-
-    const renderWholesaleTiersHtml = () => {
-      if (!prod.wholesaleTiers.length) {
-        return `<div class="p-4 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-center text-slate-400 text-xs">Belum ada harga grosir bertingkat (Contoh: Beli &ge; 6 pcs Rp 18.000, Beli &ge; 12 pcs Rp 16.500).</div>`;
-      }
-      const sorted = [...prod.wholesaleTiers].sort((a, b) => Number(a.minQty) - Number(b.minQty));
-      const normalPrice = Number(prod.price) || 0;
-      return sorted
-        .map((tier, idx) => {
-          const discPct =
-            normalPrice > 0 && tier.unitPrice < normalPrice
-              ? Math.round(((normalPrice - tier.unitPrice) / normalPrice) * 100)
-              : 0;
-          return `
-          <div class="flex items-center justify-between bg-white dark:bg-slate-900 px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-700 shadow-2xs">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-black text-xs">Min. Beli ${tier.minQty} pcs</span>
-              <span class="font-mono font-black text-sm text-slate-800 dark:text-slate-100">${formatRp(tier.unitPrice)} <span class="text-xs font-normal text-slate-400">/ pcs</span></span>
-              ${discPct > 0 ? `<span class="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[11px] font-extrabold">Hemat ${discPct}%</span>` : ""}
-            </div>
-            <button type="button" onclick="window.removeWholesaleTier('${prod.id}', ${idx})" class="px-2.5 py-1 rounded-lg text-rose-500 hover:bg-rose-500/10 font-bold text-xs">Hapus</button>
-          </div>`;
-        })
-        .join("");
-    };
-
-    const renderGroupsHtml = () => {
-      if (!prod.modifiers.length) {
-        return `<div class="p-3.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-center text-slate-400">Belum ada grup varian/add-on (contoh: Ukuran Cup, Level Pedas, Extra Topping).</div>`;
-      }
-      return prod.modifiers
-        .map(
-          (grp, gIdx) => `
-          <div class="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2">
-            <div class="flex items-center justify-between gap-2">
-              <div>
-                <span class="font-extrabold text-xs">${escapeHtml(grp.groupName)}</span>
-                <span class="ml-2 px-2 py-0.5 rounded text-[10px] font-bold ${
-                  grp.selectionType === "SINGLE"
-                    ? "bg-cyanbrand-500/20 text-brand-700 dark:text-cyanbrand-300"
-                    : "bg-amber-500/20 text-amber-700 dark:text-amber-300"
-                }">
-                  ${grp.selectionType === "SINGLE" ? "Pilih 1 (Wajib/Varian)" : "Pilih Banyak (Add-on)"}
-                </span>
-              </div>
-              <button type="button" onclick="window.removeModifierGroup('${prod.id}', ${gIdx})" class="text-rose-500 hover:underline font-bold text-[11px]">Hapus Grup</button>
-            </div>
-            <div class="space-y-1.5">
-              ${(grp.options || [])
-                .map((opt, oIdx) => {
-                  const mat = rawMaterials.find((m) => m.id === opt.materialId);
-                  return `
-                  <div class="flex items-center justify-between bg-white dark:bg-slate-900 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700">
-                    <div>
-                      <span class="font-bold">${escapeHtml(opt.label)}</span>
-                      <span class="ml-2 text-emerald-600 dark:text-emerald-400 font-mono font-bold">+Rp ${Number(
-                        opt.extraPrice || 0
-                      ).toLocaleString("id-ID")}</span>
-                      ${
-                        mat
-                          ? `<span class="ml-2 text-[10px] px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">Potong: ${opt.deductQty} ${escapeHtml(mat.unit)} ${escapeHtml(mat.name)}</span>`
-                          : ""
-                      }
-                    </div>
-                    <button type="button" onclick="window.removeModifierOption('${prod.id}', ${gIdx}, ${oIdx})" class="text-rose-500 text-xs font-bold">✕</button>
-                  </div>`;
-                })
-                .join("")}
-            </div>
-            <div class="grid grid-cols-1 sm:grid-cols-4 gap-1.5 pt-1">
-              <input type="text" id="opt-name-${gIdx}" placeholder="Nama opsi (mis: Large)" class="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs" />
-              <input type="number" id="opt-price-${gIdx}" placeholder="Harga +Rp (0)" class="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs" />
-              <select id="opt-mat-${gIdx}" class="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs">
-                <option value="">-- Tanpa Potong Bahan --</option>
-                ${rawMaterials.map((m) => `<option value="${m.id}">${escapeHtml(m.name)} (${escapeHtml(m.unit)})</option>`).join("")}
-              </select>
-              <div class="flex gap-1.5">
-                <input type="number" step="0.01" id="opt-qty-${gIdx}" placeholder="Qty BOM" class="w-20 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs" />
-                <button type="button" onclick="window.addModifierOption('${prod.id}', ${gIdx})" class="flex-1 px-2.5 py-1.5 rounded-lg bg-brand-600 text-white font-bold text-xs">+ Opsi</button>
-              </div>
-            </div>
-          </div>`
-        )
-        .join("");
-    };
-
-    openModal(
-      `
-      <div class="p-6 max-h-[90vh] overflow-y-auto space-y-5 text-xs">
-        <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
-          <div>
-            <span class="px-2 py-0.5 rounded bg-amber-500/20 text-amber-600 dark:text-amber-300 font-extrabold text-[10px]">SETUP FOTO SELF-ORDER &amp; VARIAN MENU</span>
-            <h3 class="text-base font-black mt-1">${escapeHtml(prod.name)} (${escapeHtml(prod.sku)})</h3>
-          </div>
-          <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
-        </div>
-
-        <div class="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3">
-          <div class="font-extrabold text-sm flex items-center justify-between">
-            <span>1. Foto Menu &amp; Stasiun Dapur</span>
-            ${
-              prod.imageUrl
-                ? `<button type="button" id="btn-remove-menu-photo" class="text-[11px] font-bold text-rose-500 hover:underline">Hapus Foto</button>`
-                : ""
-            }
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
-            <div class="aspect-square rounded-2xl border-2 border-dashed border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 overflow-hidden flex items-center justify-center relative">
-              ${
-                prod.imageUrl
-                  ? `<img id="preview-menu-photo" src="${prod.imageUrl}" alt="Foto Menu" class="w-full h-full object-cover" />`
-                  : `<div id="preview-menu-placeholder" class="text-center p-3 text-slate-400">
-                      <div class="text-2xl mb-1">🍽️</div>
-                      <div class="text-[10px] font-bold">Belum Ada Foto</div>
-                    </div>`
-              }
-            </div>
-
-            <div class="sm:col-span-2 space-y-2.5">
-              <div>
-                <label class="block font-bold mb-1">Upload Foto dari Perangkat (JPG / PNG / WebP)</label>
-                <input type="file" id="input-upload-menu-photo" accept="image/*" class="w-full text-xs file:mr-3 file:py-2 file:px-3.5 file:rounded-xl file:border-0 file:text-xs file:font-extrabold file:bg-amber-500 file:text-navy-950 hover:file:bg-amber-400 cursor-pointer" />
-                <p class="text-[10px] text-slate-400 mt-1">Foto otomatis dikompresi agar cepat tersinkron ke semua perangkat &amp; QR Meja.</p>
-              </div>
-              <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <div class="flex items-center gap-2">
-                  <label class="text-[11px] font-extrabold text-slate-600 dark:text-slate-300">Stasiun KDS:</label>
-                  <select id="input-menu-kds-station" class="px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-extrabold text-xs">
-                    <option value="KITCHEN" ${(prod.kdsStation || "KITCHEN") === "KITCHEN" ? "selected" : ""}>🍳 Kitchen (Dapur Utama)</option>
-                    <option value="BAR" ${prod.kdsStation === "BAR" ? "selected" : ""}>🍹 Bar / Barista (Minuman)</option>
-                    <option value="PASTRY" ${prod.kdsStation === "PASTRY" ? "selected" : ""}>🥐 Pastry / Dessert</option>
-                  </select>
-                </div>
-                <label class="inline-flex items-center gap-2 font-bold cursor-pointer">
-                  <input type="checkbox" id="input-menu-best-seller" ${prod.isBestSeller ? "checked" : ""} class="accent-amber-500 w-4 h-4" />
-                  <span>Favorit (Best Seller)</span>
-                </label>
-                <button type="button" id="btn-save-menu-media" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-navy-950 font-extrabold shadow">Simpan Foto &amp; Info</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="p-4 rounded-2xl bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/60 space-y-3.5">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div class="font-extrabold text-sm text-emerald-800 dark:text-emerald-300">2. Harga Grosir Bertingkat (Otomatis Berubah Sesuai Qty Beli)</div>
-              <div class="text-[11px] text-slate-500 dark:text-slate-400">Harga Normal Eceran: <b class="font-mono text-slate-800 dark:text-slate-200">${formatRp(prod.price)} / pcs</b></div>
-            </div>
-            <div class="flex items-center gap-1.5">
-              <span class="text-[10px] font-bold text-slate-400">Preset Qty:</span>
-              <button type="button" onclick="document.getElementById('new-tier-min-qty').value=6" class="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-[11px] font-extrabold hover:border-emerald-500">6 pcs</button>
-              <button type="button" onclick="document.getElementById('new-tier-min-qty').value=12" class="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-[11px] font-extrabold hover:border-emerald-500">12 pcs</button>
-              <button type="button" onclick="document.getElementById('new-tier-min-qty').value=24" class="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-[11px] font-extrabold hover:border-emerald-500">24 pcs</button>
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-            <div class="sm:col-span-4 space-y-1">
-              <label class="block text-[11px] font-extrabold text-slate-700 dark:text-slate-200">Minimal Qty Beli (Pcs)</label>
-              <input type="number" min="2" id="new-tier-min-qty" placeholder="Contoh: 6" class="w-full px-4 py-3 text-base rounded-xl border-2 border-slate-300 dark:border-slate-600 focus:border-emerald-500 outline-none bg-white dark:bg-slate-900 font-mono font-black" />
-            </div>
-            <div class="sm:col-span-5 space-y-1">
-              <label class="block text-[11px] font-extrabold text-slate-700 dark:text-slate-200">Harga Satuan Grosir (Rp)</label>
-              <input type="number" min="0" id="new-tier-unit-price" placeholder="Contoh: 18000" class="w-full px-4 py-3 text-base rounded-xl border-2 border-slate-300 dark:border-slate-600 focus:border-emerald-500 outline-none bg-white dark:bg-slate-900 font-mono font-black" />
-            </div>
-            <div class="sm:col-span-3">
-              <button type="button" onclick="window.addWholesaleTier('${prod.id}')" class="w-full py-3.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shadow-md transition">
-                + Tambah Level
-              </button>
-            </div>
-          </div>
-          <div class="space-y-2">${renderWholesaleTiersHtml()}</div>
-        </div>
-
-        <div class="space-y-3">
-          <div class="font-extrabold text-sm">3. Varian, Level &amp; Add-On Topping (Opsional)</div>
-          <div class="p-3 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 flex flex-col sm:flex-row gap-2">
-            <input type="text" id="new-mod-group-name" placeholder="Nama Grup (mis: Ukuran Cup / Level Pedas / Topping)" class="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold" />
-            <select id="new-mod-group-type" class="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold">
-              <option value="SINGLE">Pilih Satu (Radio)</option>
-              <option value="MULTIPLE">Pilih Banyak (Checkbox Add-on)</option>
-            </select>
-            <button type="button" onclick="window.addModifierGroup('${prod.id}')" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold">+ Tambah Grup</button>
-          </div>
-          <div class="space-y-2.5">${renderGroupsHtml()}</div>
-        </div>
-      </div>
-    `,
-      "max-w-3xl"
-    );
-
-    let pendingImageDataUrl = prod.imageUrl || "";
-
-    const fileInput = document.getElementById("input-upload-menu-photo");
-    if (fileInput) {
-      fileInput.onchange = async (e) => {
-        const file = e.target.files && e.target.files[0];
-        if (!file) return;
-        try {
-          pendingImageDataUrl = await compressMenuImageFile(file);
-          const prevImg = document.getElementById("preview-menu-photo");
-          if (prevImg) {
-            prevImg.src = pendingImageDataUrl;
-          } else {
-            const ph = document.getElementById("preview-menu-placeholder");
-            if (ph && ph.parentNode) {
-              ph.parentNode.innerHTML = `<img id="preview-menu-photo" src="${pendingImageDataUrl}" alt="Foto Menu" class="w-full h-full object-cover" />`;
-            }
-          }
-        } catch (err) {
-          if (typeof showToast === "function") showToast("Gagal memproses gambar", "error");
-        }
-      };
-    }
-
-    const removePhotoBtn = document.getElementById("btn-remove-menu-photo");
-    if (removePhotoBtn) {
-      removePhotoBtn.onclick = () => {
-        prod.imageUrl = "";
-        persistCoreStateToCloud();
-        window.openMenuMediaAndModifierModal(prod.id);
-      };
-    }
-
-    const saveMediaBtn = document.getElementById("btn-save-menu-media");
-    if (saveMediaBtn) {
-      saveMediaBtn.onclick = () => {
-        prod.imageUrl = pendingImageDataUrl;
-        prod.description = document.getElementById("input-menu-description")?.value.trim() || "";
-        prod.kdsStation = document.getElementById("input-menu-kds-station")?.value || "KITCHEN";
-        prod.isBestSeller = Boolean(document.getElementById("input-menu-best-seller")?.checked);
-
-        persistCoreStateToCloud();
-        rerenderPosScreen();
-        if (typeof showToast === "function") {
-          showToast(`Foto & info menu "${prod.name}" tersimpan & tersinkron ke semua perangkat!`, "success");
-        }
-        closeModal();
-      };
-    }
-  };
-
-  window.addModifierGroup = function (productId) {
-    const st = getCoreAppState();
-    const prod = (st?.products || []).find((p) => p.id === productId);
-    const name = document.getElementById("new-mod-group-name")?.value.trim();
-    const selectionType = document.getElementById("new-mod-group-type")?.value || "SINGLE";
-    if (!prod || !name) return;
-    prod.modifiers.push({ groupName: name, selectionType, options: [] });
-    persistCoreStateToCloud();
-    window.openMenuMediaAndModifierModal(productId);
-  };
-
-  window.removeModifierGroup = function (productId, gIdx) {
-    const st = getCoreAppState();
-    const prod = (st?.products || []).find((p) => p.id === productId);
-    if (!prod) return;
-    prod.modifiers.splice(gIdx, 1);
-    persistCoreStateToCloud();
-    window.openMenuMediaAndModifierModal(productId);
-  };
-
-  window.addModifierOption = function (productId, gIdx) {
-    const st = getCoreAppState();
-    const prod = (st?.products || []).find((p) => p.id === productId);
-    if (!prod || !prod.modifiers[gIdx]) return;
-    const label = document.getElementById(`opt-name-${gIdx}`)?.value.trim();
-    const extraPrice = Number(document.getElementById(`opt-price-${gIdx}`)?.value || 0);
-    const materialId = document.getElementById(`opt-mat-${gIdx}`)?.value || "";
-    const deductQty = Number(document.getElementById(`opt-qty-${gIdx}`)?.value || 0);
-    if (!label) return;
-
-    prod.modifiers[gIdx].options.push({
-      id: "opt_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
-      label,
-      extraPrice,
-      materialId,
-      deductQty
-    });
-    persistCoreStateToCloud();
-    window.openMenuMediaAndModifierModal(productId);
-  };
-
-  window.removeModifierOption = function (productId, gIdx, oIdx) {
-    const st = getCoreAppState();
-    const prod = (st?.products || []).find((p) => p.id === productId);
-    if (!prod || !prod.modifiers[gIdx]) return;
-    prod.modifiers[gIdx].options.splice(oIdx, 1);
-    persistCoreStateToCloud();
-    window.openMenuMediaAndModifierModal(productId);
-  };
-
-  window.addWholesaleTier = function (productId) {
-    const st = getCoreAppState();
-    const prod = (st?.products || []).find((p) => p.id === productId);
-    if (!prod) return;
-    if (!Array.isArray(prod.wholesaleTiers)) prod.wholesaleTiers = [];
-
-    const minQty = parseInt(document.getElementById("new-tier-min-qty")?.value || "0", 10);
-    const unitPrice = Number(document.getElementById("new-tier-unit-price")?.value || "0");
-    if (minQty < 2 || unitPrice <= 0) {
-      if (typeof showToast === "function") showToast("Isi minimal qty (>=2) dan harga grosir dengan benar!", "warning");
-      return;
-    }
-
-    const existingIdx = prod.wholesaleTiers.findIndex((t) => Number(t.minQty) === minQty);
-    if (existingIdx >= 0) {
-      prod.wholesaleTiers[existingIdx].unitPrice = unitPrice;
-    } else {
-      prod.wholesaleTiers.push({ minQty, unitPrice });
-    }
-    prod.wholesaleTiers.sort((a, b) => Number(a.minQty) - Number(b.minQty));
-
-    persistCoreStateToCloud();
-    window.openMenuMediaAndModifierModal(productId);
-  };
-
-  window.removeWholesaleTier = function (productId, idx) {
-    const st = getCoreAppState();
-    const prod = (st?.products || []).find((p) => p.id === productId);
-    if (!prod || !Array.isArray(prod.wholesaleTiers)) return;
-    prod.wholesaleTiers.sort((a, b) => Number(a.minQty) - Number(b.minQty));
-    prod.wholesaleTiers.splice(idx, 1);
-    persistCoreStateToCloud();
-    window.openMenuMediaAndModifierModal(productId);
-  };
-
-  function openModifierSelectionModal(prod, onConfirmCallback) {
-    openModal(
-      `
-      <div class="p-6 max-h-[88vh] overflow-y-auto space-y-4 text-xs">
-        <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
-          <div class="flex items-center gap-3">
-            ${
-              prod.imageUrl
-                ? `<img src="${prod.imageUrl}" alt="${escapeHtml(prod.name)}" class="w-12 h-12 rounded-xl object-cover border border-slate-200" />`
-                : ""
-            }
-            <div>
-              <h3 class="text-base font-extrabold">${escapeHtml(prod.name)}</h3>
-              <p class="text-slate-500">Harga Dasar: <span class="font-bold text-amber-600">Rp ${Number(prod.price).toLocaleString("id-ID")}</span></p>
-            </div>
-          </div>
-          <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
-        </div>
-
-        <form id="pos-modifier-select-form" class="space-y-4">
-          ${prod.modifiers
-            .map(
-              (grp, gIdx) => `
-              <div class="space-y-2">
-                <div class="font-extrabold text-slate-700 dark:text-slate-200">${escapeHtml(grp.groupName)}</div>
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  ${(grp.options || [])
-                    .map(
-                      (opt, oIdx) => `
-                      <label class="flex items-center justify-between p-3 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-amber-500 cursor-pointer bg-slate-50/70 dark:bg-slate-800/50">
-                        <span class="flex items-center gap-2 font-semibold">
-                          <input type="${grp.selectionType === "SINGLE" ? "radio" : "checkbox"}" name="mod_grp_${gIdx}" value="${escapeHtml(String(opt.id ?? oIdx))}" ${
-                        grp.selectionType === "SINGLE" && oIdx === 0 ? "checked" : ""
-                      } class="accent-amber-500" />
-                          <span>${escapeHtml(opt.label)}</span>
-                        </span>
-                        <span class="font-mono font-bold text-emerald-600 dark:text-emerald-400">${
-                          opt.extraPrice > 0 ? "+Rp " + Number(opt.extraPrice).toLocaleString("id-ID") : "Gratis"
-                        }</span>
-                      </label>`
-                    )
-                    .join("")}
-                </div>
-              </div>`
-            )
-            .join("")}
-
-          <div>
-            <label class="block font-bold mb-1">Catatan Khusus Dapur / Barista (Opsional)</label>
-            <input type="text" id="mod-item-note" placeholder="Contoh: Es sedikit, jangan pedas..." class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
-          </div>
-
-          <div class="flex justify-end gap-2 pt-2">
-            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 font-bold">Batal</button>
-            <button type="submit" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-navy-950 font-extrabold">Tambahkan ke Pesanan</button>
-          </div>
-        </form>
-      </div>
-    `,
-      "max-w-lg"
-    );
-
-    const formEl = document.getElementById("pos-modifier-select-form");
-    if (formEl) {
-      formEl.onsubmit = (e) => {
-        e.preventDefault();
-        const selectedOptions = [];
-        let totalExtra = 0;
-
-        prod.modifiers.forEach((grp, gIdx) => {
-          const checkedInputs = formEl.querySelectorAll(`input[name="mod_grp_${gIdx}"]:checked`);
-          checkedInputs.forEach((inp) => {
-            const opt = (grp.options || []).find((o, idx) => String(o.id ?? idx) === String(inp.value));
-            if (opt) {
-              selectedOptions.push({
-                groupName: grp.groupName,
-                label: opt.label,
-                extraPrice: Number(opt.extraPrice || 0),
-                materialId: opt.materialId || "",
-                deductQty: Number(opt.deductQty || 0)
-              });
-              totalExtra += Number(opt.extraPrice || 0);
-            }
-          });
-        });
-
-        const customNote = document.getElementById("mod-item-note")?.value.trim() || "";
-        const modSummaryText = selectedOptions.map((o) => o.label).join(", ");
-        const combinedNote = [modSummaryText, customNote].filter(Boolean).join(" | ");
-
-        if (typeof onConfirmCallback === "function") {
-          onConfirmCallback({
-            productId: prod.id,
-            name: modSummaryText ? `${prod.name} (${modSummaryText})` : prod.name,
-            sku: prod.sku,
-            price: Number(prod.price) + totalExtra,
-            cost: Number(prod.cost || 0),
-            qty: 1,
-            promoPercent: Number(prod.promoPercent || 0),
-            manualDiscountPercent: 0,
-            note: combinedNote,
-            selectedModifiers: selectedOptions
-          });
-          closeModal();
-          return;
-        }
-
-        const activeCart = getCoreCart();
-        const variantKey = `${prod.id}__${modSummaryText}__${customNote}`;
-        const existing = activeCart.find((c) => c.variantKey === variantKey);
-        if (existing) {
-          existing.qty += 1;
-        } else {
-          activeCart.push({
-            variantKey,
-            productId: prod.id,
-            name: modSummaryText ? `${prod.name} (${modSummaryText})` : prod.name,
-            sku: prod.sku,
-            price: Number(prod.price) + totalExtra,
-            cost: Number(prod.cost || 0),
-            qty: 1,
-            promoPercent: Number(prod.promoPercent || 0),
-            manualDiscountPercent: 0,
-            note: combinedNote,
-            selectedModifiers: selectedOptions
-          });
-        }
-
-        deductModifierRawMaterials(selectedOptions, 1);
-        applyWholesalePricingToCart();
-        closeModal();
-        rerenderPosScreen();
-      };
-    }
-  }
-
-  function deductModifierRawMaterials(selectedModifiers, itemQty) {
-    const st = getCoreAppState();
-    if (!Array.isArray(selectedModifiers) || !Array.isArray(st?.rawMaterials)) return;
-    selectedModifiers.forEach((mod) => {
-      if (mod.materialId && mod.deductQty > 0) {
-        const mat = st.rawMaterials.find((m) => m.id === mod.materialId);
-        if (mat) {
-          mat.stock = Math.max(0, Number(mat.stock || 0) - Number(mod.deductQty) * Number(itemQty || 1));
-        }
-      }
-    });
-  }
-
-  // ==========================================================================
-  // 5. BAR AKSI OPEN BILL & CRM LOYALTY MEMBER DI KERANJANG KASIR UTAMA (POS)
-  // ==========================================================================
-  function createMultiStationKdsTickets({ tenantId, billId, tableNumber, orderType, items, notes, now }) {
-    const st = getCoreAppState();
-    const products = st?.products || [];
-    const groupedByStation = {};
-
-    (items || []).forEach((it) => {
-      const prod = products.find((p) => p.id === (it.productId || it.id));
-      const station = (it.station || prod?.kdsStation || "KITCHEN").toUpperCase();
-      if (!groupedByStation[station]) groupedByStation[station] = [];
-      groupedByStation[station].push({ ...it, station });
-    });
-
-    const stations = Object.keys(groupedByStation);
-    if (!stations.length) return [];
-
-    return stations.map((stationName) => ({
-      id: "KDS-" + stationName + "-" + Date.now() + "-" + Math.random().toString(36).slice(2, 5),
-      tenant_id: tenantId,
-      bill_id: billId,
-      order_number: "#" + String(Math.floor(100 + Math.random() * 900)),
-      table_number: tableNumber,
-      order_type: orderType,
-      station: stationName,
-      status: "ANTRI",
-      items_json: groupedByStation[stationName],
-      notes: notes || "",
-      target_minutes: stationName === "BAR" ? 6 : 12,
-      created_at: now,
-      started_at: null,
-      completed_at: null
-    }));
-  }
-
-  function injectPosFnbActionBar() {
-    const container = document.getElementById("module-container");
-    if (!container || document.getElementById("fnb-pos-cart-bar")) return;
-
-    const checkoutBtn = container.querySelector('button[onclick="openCheckoutModal()"]');
-    if (!checkoutBtn || !checkoutBtn.parentNode) return;
-
-    const st = getCoreAppState();
-    const members = st?.members || [];
-    const activeMember = members.find((m) => m.id === fnbState.selectedMemberId);
-    const pointValRp = Number(st?.loyaltyConfig?.pointValueRp || 500);
-    const activeBill = fnbState.openBills.find((b) => b.id === fnbState.activeBillIdForPos && b.status === "OPEN");
-    const splitBillParent = fnbState.splitPartialContext
-      ? fnbState.openBills.find((b) => b.id === fnbState.splitPartialContext.parentBillId && b.status === "OPEN")
-      : null;
-
-    const wholesaleActiveCount = getCoreCart().filter((c) => c.isWholesaleApplied).length;
-
-    const bar = document.createElement("div");
-    bar.id = "fnb-pos-cart-bar";
-    bar.className = "mt-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2";
-    bar.innerHTML = `
-      ${
-        wholesaleActiveCount > 0
-          ? `<div class="px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[10px] font-extrabold flex items-center justify-between">
-              <span>🏷️ Harga Grosir Otomatis Aktif (${wholesaleActiveCount} item)</span>
-            </div>`
-          : ""
-      }
-
-      <div class="p-2 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 space-y-1.5">
-        <div class="flex items-center justify-between text-[10px] font-extrabold text-slate-600 dark:text-slate-300">
-          <span>🎁 CRM Member &amp; Poin Loyalty</span>
-          <button type="button" id="btn-pos-quick-add-member" class="text-emerald-600 dark:text-emerald-400 hover:underline">+ Member Baru</button>
-        </div>
-        <select id="select-pos-crm-member" class="w-full px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold">
-          <option value="">-- Tanpa Member (Pelanggan Umum) --</option>
-          ${members
-            .map(
-              (m) =>
-                `<option value="${m.id}" ${m.id === fnbState.selectedMemberId ? "selected" : ""}>${escapeHtml(
-                  m.name
-                )} (${escapeHtml(m.phone)}) • ${m.points} Poin</option>`
-            )
-            .join("")}
-        </select>
-        ${
-          activeMember && Number(activeMember.points || 0) > 0
-            ? `<div class="flex items-center justify-between gap-2 pt-0.5 text-[10px]">
-                <span class="text-amber-600 dark:text-amber-300 font-bold">Tukar Poin (1 pt = ${formatRp(pointValRp)}):</span>
-                <input type="number" id="input-pos-redeem-points" min="0" max="${activeMember.points}" value="${
-                fnbState.redeemPointsUsed || 0
-              }" class="w-20 px-2 py-1 rounded border border-amber-400 bg-white dark:bg-slate-900 font-mono font-bold text-right" />
-              </div>`
-            : ""
-        }
-      </div>
-
-      <div class="flex items-center justify-between text-[11px]">
-        <span class="font-bold text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
-          <i data-lucide="utensils" class="w-3.5 h-3.5 text-amber-500"></i>
-          ${
-            splitBillParent
-              ? `Split Bill Parsial: <b>Meja ${escapeHtml(splitBillParent.table_number)}</b>`
-              : activeBill
-              ? `Meja Aktif: <b>${escapeHtml(activeBill.table_number)}</b> (${escapeHtml(activeBill.customer_name)})`
-              : "Mode Kasir Langsung (Take Away)"
-          }
-        </span>
-        ${
-          activeBill || splitBillParent
-            ? `<button type="button" id="btn-fnb-detach-table" class="text-[10px] font-bold text-rose-500 hover:underline">Lepas Meja</button>`
-            : ""
-        }
-      </div>
-      <div class="grid grid-cols-2 gap-1.5">
-        <button type="button" id="btn-fnb-save-open-bill" class="py-2 px-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-navy-950 text-[11px] font-extrabold flex items-center justify-center gap-1.5 shadow-sm transition">
-          <i data-lucide="bell-ring" class="w-3.5 h-3.5"></i>
-          <span>Simpan ke Meja / KDS</span>
-        </button>
-        <button type="button" id="btn-fnb-goto-tables" class="py-2 px-2.5 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-100 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-[11px] font-bold flex items-center justify-center gap-1.5 transition">
-          <i data-lucide="layout-grid" class="w-3.5 h-3.5 text-amber-500"></i>
-          <span>Pilih Meja</span>
-        </button>
-      </div>
-    `;
-
-    checkoutBtn.parentNode.insertAdjacentElement("afterend", bar);
-
-    document.getElementById("select-pos-crm-member")?.addEventListener("change", (e) => {
-      fnbState.selectedMemberId = e.target.value || null;
-      fnbState.redeemPointsUsed = 0;
-      const mbr = (getCoreAppState()?.members || []).find((m) => m.id === fnbState.selectedMemberId);
-      if (mbr) {
-        try {
-          if (typeof cartCustomerName !== "undefined") cartCustomerName = `${mbr.name} (${mbr.phone})`;
-        } catch (err) {}
-      }
-      const oldBar = document.getElementById("fnb-pos-cart-bar");
-      if (oldBar) oldBar.remove();
-      injectPosFnbActionBar();
-    });
-
-    document.getElementById("input-pos-redeem-points")?.addEventListener("change", (e) => {
-      const mbr = (getCoreAppState()?.members || []).find((m) => m.id === fnbState.selectedMemberId);
-      const maxPts = Number(mbr?.points || 0);
-      fnbState.redeemPointsUsed = Math.max(0, Math.min(maxPts, parseInt(e.target.value || "0", 10)));
-      e.target.value = fnbState.redeemPointsUsed;
-    });
-
-    document.getElementById("btn-pos-quick-add-member")?.addEventListener("click", () => {
-      openAddCrmMemberModal(() => {
-        const oldBar = document.getElementById("fnb-pos-cart-bar");
-        if (oldBar) oldBar.remove();
-        injectPosFnbActionBar();
-      });
-    });
-
-    document.getElementById("btn-fnb-save-open-bill").onclick = openSaveToTableModal;
-    document.getElementById("btn-fnb-goto-tables").onclick = () => navigatePosTab("fnb_tables");
-
-    const detachBtn = document.getElementById("btn-fnb-detach-table");
-    if (detachBtn) {
-      detachBtn.onclick = () => {
-        fnbState.activeBillIdForPos = null;
-        fnbState.splitPartialContext = null;
-        fnbState.selectedTableId = null;
-        rerenderPosScreen();
-      };
-    }
-
-    if (typeof safeIcons === "function") safeIcons();
-  }
-
-  function finalizePartialSplitBillPayment() {
-    const ctx = fnbState.splitPartialContext;
-    if (!ctx) return;
-    const parentBill = fnbState.openBills.find((b) => b.id === ctx.parentBillId && b.status === "OPEN");
-    fnbState.splitPartialContext = null;
-    if (!parentBill) return;
-
-    ctx.selectedItems.forEach((sel) => {
-      const targetItem = parentBill.items_json[sel.idx];
-      if (targetItem) {
-        targetItem.qty = Math.max(0, Number(targetItem.qty) - Number(sel.qty));
-      }
-    });
-
-    parentBill.items_json = parentBill.items_json.filter((it) => Number(it.qty) > 0);
-    parentBill.updated_at = new Date().toISOString();
-
-    if (parentBill.items_json.length === 0) {
-      finalizePaidOpenBill(parentBill.id);
-    } else {
-      recalculateOpenBillTotals(parentBill);
-      saveFnbLocalCache();
-      syncFnbToCloud(parentBill, null);
-      if (typeof showToast === "function") {
-        showToast(`Split Bill lunas! Sisa pesanan Meja ${parentBill.table_number} tetap terbuka.`, "success");
-      }
-    }
-  }
-
-  function recalculateOpenBillTotals(bill) {
-    if (!bill) return;
-    const st = getCoreAppState();
-    const taxRate = Number(st?.config?.taxPercent || 0) / 100;
-    const serviceRate = Number(st?.config?.servicePercent || 0) / 100;
-
-    const sub = (bill.items_json || []).reduce((sum, it) => {
-      const discPct = Math.max(Number(it.promoPercent || 0), Number(it.manualDiscountPercent || 0));
-      const netPrice = Number(it.price || 0) * (1 - discPct / 100);
-      return sum + netPrice * Number(it.qty || 1);
-    }, 0);
-
-    bill.subtotal = Math.round(sub);
-    bill.service_amount = Math.round(bill.subtotal * serviceRate);
-    bill.tax_amount = Math.round((bill.subtotal + bill.service_amount) * taxRate);
-    bill.grand_total = bill.subtotal + bill.service_amount + bill.tax_amount;
-  }
-
-  function finalizePaidOpenBill(billId) {
-    const bill = fnbState.openBills.find((b) => b.id === billId);
-    fnbState.activeBillIdForPos = null;
-    fnbState.selectedTableId = null;
-    if (!bill) return;
-
-    bill.status = "PAID";
-    bill.updated_at = new Date().toISOString();
-
-    fnbState.tables.forEach((t) => {
-      if (t.active_bill_id === billId || t.id === bill.table_id || (bill.merged_tables || []).includes(t.id)) {
-        t.status = "KOSONG";
-        t.active_bill_id = null;
-        t.merged_into_table_id = null;
-        t.updated_at = new Date().toISOString();
-      }
-    });
-
-    saveFnbLocalCache();
-    syncFnbToCloud(bill, null);
-  }
-
-  function postVoidSpoilageJournal(bill) {
-    const st = getCoreAppState();
-    if (!bill || !st || !Array.isArray(st.journals)) return;
-    const totalCost = (bill.items_json || []).reduce(
-      (sum, it) => sum + Number(it.cost || 0) * Number(it.qty || 1),
-      0
-    );
-    if (totalCost <= 0) return;
-
-    const ref = "JRN-VOID-" + bill.id;
-    if (st.journals.some((j) => j.ref === ref)) return;
-
-    st.journals.unshift({
-      id: ref,
-      ref,
-      date: new Date().toISOString(),
-      description: `Void / Spoilage Meja ${bill.table_number} (${bill.customer_name})`,
-      entries: [
-        { accountCode: "5205", accountName: "Beban Food Waste, Spoilage & Void Dapur", debit: totalCost, credit: 0 },
-        { accountCode: "1301", accountName: "Persediaan Barang Dagang & Bahan Baku", debit: 0, credit: totalCost }
-      ]
-    });
-    persistCoreStateToCloud();
-  }
-
-  function openSaveToTableModal() {
-    const activeCart = getCoreCart();
-    if (!activeCart.length) {
-      if (typeof showToast === "function") showToast("Keranjang masih kosong!", "warning");
-      return;
-    }
-
-    const availableTables = fnbState.tables.filter((t) => !t.merged_into_table_id);
-    const activeBill = fnbState.openBills.find((b) => b.id === fnbState.activeBillIdForPos && b.status === "OPEN");
-    const defaultTableId = activeBill?.table_id || fnbState.selectedTableId || availableTables[0]?.id || "";
-    const defaultGuest = activeBill?.customer_name || "Tamu Meja";
-
-    openModal(
-      `
-      <div class="p-6 space-y-4 text-xs">
-        <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
-          <h3 class="text-base font-extrabold">Simpan Pesanan ke Meja &amp; Kirim ke Dapur (KDS)</h3>
-          <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
-        </div>
-        <div class="space-y-3">
-          <div>
-            <label class="block font-bold mb-1">Pilih Meja *</label>
-            <select id="save-bill-table-select" class="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold">
-              ${availableTables
-                .map(
-                  (t) =>
-                    `<option value="${t.id}" ${t.id === defaultTableId ? "selected" : ""}>Meja ${escapeHtml(
-                      t.table_number
-                    )} — ${escapeHtml(t.area_name)} (${t.status})</option>`
-                )
-                .join("")}
-            </select>
-          </div>
-          <div class="grid grid-cols-2 gap-2.5">
-            <div>
-              <label class="block font-bold mb-1">Nama Tamu / Pemesan</label>
-              <input type="text" id="save-bill-customer" value="${escapeHtml(
-                defaultGuest
-              )}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold" />
-            </div>
-            <div>
-              <label class="block font-bold mb-1">Jumlah Tamu (Pax)</label>
-              <input type="number" id="save-bill-pax" value="${
-                activeBill?.pax || 2
-              }" min="1" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold" />
-            </div>
-          </div>
-          <div>
-            <label class="block font-bold mb-1">Catatan Tambahan untuk Dapur / Bar (Opsional)</label>
-            <input type="text" id="save-bill-kds-notes" placeholder="Contoh: Keluarkan minuman duluan..." class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
-          </div>
-        </div>
-        <div class="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
-          <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 font-bold">Batal</button>
-          <button type="button" id="btn-confirm-save-bill-table" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-navy-950 font-extrabold shadow">
-            Simpan &amp; Kirim ke KDS
-          </button>
-        </div>
-      </div>
-    `,
-      "max-w-md"
-    );
-
-    document.getElementById("btn-confirm-save-bill-table")?.addEventListener("click", () => {
-      const tableId = document.getElementById("save-bill-table-select")?.value;
-      const table = fnbState.tables.find((t) => t.id === tableId);
-      if (!table) return;
-
-      const customerName = document.getElementById("save-bill-customer")?.value.trim() || `Tamu ${table.table_number}`;
-      const pax = parseInt(document.getElementById("save-bill-pax")?.value || "2", 10) || 2;
-      const kdsNotes = document.getElementById("save-bill-kds-notes")?.value.trim() || "";
-      const now = new Date().toISOString();
-      const tenantId = getFnbTenantId();
-      const incomingItems = activeCart.map((c) => ({ ...c }));
-
-      let bill =
-        fnbState.openBills.find((b) => b.id === table.active_bill_id && b.status === "OPEN") ||
-        fnbState.openBills.find((b) => b.id === fnbState.activeBillIdForPos && b.status === "OPEN");
-
-      if (bill) {
-        if (fnbState.activeBillIdForPos === bill.id) {
-          bill.items_json = incomingItems;
-        } else {
-          incomingItems.forEach((inc) => {
-            const ex = bill.items_json.find((x) => x.productId === inc.productId && (x.note || "") === (inc.note || ""));
-            if (ex) ex.qty += inc.qty;
-            else bill.items_json.push(inc);
-          });
-        }
-        bill.customer_name = customerName;
-        bill.pax = pax;
-        bill.updated_at = now;
-      } else {
-        bill = {
-          id: "BILL-" + Date.now(),
-          tenant_id: tenantId,
-          table_id: table.id,
-          table_number: table.table_number,
-          customer_name: customerName,
-          pax,
-          status: "OPEN",
-          source: "POS",
-          has_unread_qr_order: false,
-          items_json: incomingItems,
-          subtotal: 0,
-          tax_amount: 0,
-          service_amount: 0,
-          grand_total: 0,
-          merged_tables: [],
-          opened_at: now,
-          updated_at: now
-        };
-        fnbState.openBills.unshift(bill);
-      }
-
-      recalculateOpenBillTotals(bill);
-
-      table.status = "TERISI";
-      table.active_bill_id = bill.id;
-      table.updated_at = now;
-
-      const kdsTickets = createMultiStationKdsTickets({
-        tenantId,
-        billId: bill.id,
-        tableNumber: table.table_number,
-        orderType: table.area_name.toLowerCase().includes("take") ? "TAKE_AWAY" : "DINE_IN",
-        items: incomingItems,
-        notes: kdsNotes,
-        now
-      });
-
-      kdsTickets.forEach((tkt) => fnbState.kdsOrders.unshift(tkt));
-
-      setCoreCart([]);
-      fnbState.activeBillIdForPos = null;
-      fnbState.selectedTableId = null;
-
-      saveFnbLocalCache();
-      syncFnbToCloud(bill, null);
-      const sb = getSupaClient();
-      if (sb && kdsTickets.length) {
-        sb.from("artur_kds_orders").upsert(kdsTickets, { onConflict: "id" }).then(() => {}).catch(() => {});
-      }
-      closeModal();
-      rerenderPosScreen();
-
-      if (typeof showToast === "function") {
-        const stLabels = [...new Set(kdsTickets.map((t) => t.station))].join(" & ");
-        showToast(`Pesanan Meja ${table.table_number} dikirim ke KDS (${stLabels})!`, "success");
-      }
-    });
-  }
-
-  // ==========================================================================
-  // 6. HALAMAN DENAH MEJA, TRANSFER MEJA, MERGE TABLE & SPLIT BILL
-  // ==========================================================================
-  function renderTablesView(container) {
-    if (!container) container = document.getElementById("module-container");
-    if (!container) return;
-
-    const areas = ["SEMUA", ...new Set(fnbState.tables.map((t) => t.area_name))];
-    const filteredTables = fnbState.tables.filter((t) => {
-      if (t.merged_into_table_id) return false;
-      return fnbState.activeArea === "SEMUA" || t.area_name === fnbState.activeArea;
-    });
-
-    const totalTables = fnbState.tables.filter((t) => !t.merged_into_table_id).length;
-    const occupiedCount = fnbState.tables.filter((t) => !t.merged_into_table_id && t.status !== "KOSONG").length;
-    const emptyCount = totalTables - occupiedCount;
-
-    container.innerHTML = `
-      <div class="space-y-4">
-        <div class="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div>
-            <h3 class="text-base font-extrabold flex items-center gap-2">
-              <i data-lucide="utensils" class="w-5 h-5 text-amber-500"></i>
-              <span>Manajemen Denah Meja &amp; Open Bill</span>
-            </h3>
-            <p class="text-xs text-slate-400 mt-0.5">Kelola status meja, pindah meja, gabung meja (Merge), Split Bill, dan QR Self-Order.</p>
-          </div>
-          <div class="flex flex-wrap items-center gap-2 text-xs">
-            <span class="px-3 py-1.5 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-bold">Kosong: ${emptyCount}</span>
-            <span class="px-3 py-1.5 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 font-bold">Terisi: ${occupiedCount}</span>
-            <button type="button" id="btn-fnb-add-table" class="px-3.5 py-2 rounded-xl bg-navy-900 hover:bg-navy-800 text-cyanbrand-400 font-bold flex items-center gap-1.5 shadow-sm">
-              <i data-lucide="plus" class="w-4 h-4"></i>
-              <span>Tambah Meja</span>
-            </button>
-          </div>
-        </div>
-
-        <div class="flex items-center gap-2 overflow-x-auto pb-1">
-          ${areas
-            .map((area) => {
-              const active = fnbState.activeArea === area;
-              return `<button type="button" data-area="${escapeHtml(area)}" class="btn-filter-area px-3.5 py-1.5 rounded-xl text-xs font-bold shrink-0 transition ${
-                active
-                  ? "bg-amber-500 text-navy-950 shadow-sm"
-                  : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800"
-              }">${escapeHtml(area)}</button>`;
-            })
-            .join("")}
-        </div>
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          ${filteredTables
-            .map((table) => {
-              const bill = fnbState.openBills.find(
-                (b) =>
-                  b.status === "OPEN" &&
-                  (b.id === table.active_bill_id ||
-                    b.table_id === table.id ||
-                    String(b.table_number || "").trim().toUpperCase() === String(table.table_number || "").trim().toUpperCase())
-              );
-              const isOccupied = (table.status !== "KOSONG" || Boolean(bill)) && Boolean(bill);
-              const isWaitingBill = table.status === "MENUNGGU_BILL";
-              const durationMin = bill
-                ? Math.max(1, Math.floor((Date.now() - new Date(bill.opened_at).getTime()) / 60000))
-                : 0;
-              const mergedNames =
-                bill && bill.merged_tables && bill.merged_tables.length > 0
-                  ? bill.merged_tables
-                      .map((mid) => fnbState.tables.find((x) => x.id === mid)?.table_number || "")
-                      .filter(Boolean)
-                      .join(", ")
-                  : "";
-
-              return `
-              <div class="rounded-2xl border-2 p-4 flex flex-col justify-between transition shadow-xs ${
-                isWaitingBill
-                  ? "bg-rose-500/10 border-rose-500 animate-pulse"
-                  : isOccupied
-                  ? "bg-amber-500/5 border-amber-500/60"
-                  : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-emerald-500/60"
-              }">
-                <div>
-                  <div class="flex items-start justify-between gap-2">
-                    <div>
-                      <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400">${escapeHtml(table.area_name)}</span>
-                      <h4 class="text-xl font-black flex items-center gap-1.5">
-                        ${escapeHtml(table.table_number)}
-                        ${
-                          mergedNames
-                            ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded bg-purple-500/20 text-purple-600 dark:text-purple-300">+ ${escapeHtml(mergedNames)}</span>`
-                            : ""
-                        }
-                      </h4>
-                    </div>
-                    <span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold ${
-                      isWaitingBill
-                        ? "bg-rose-600 text-white"
-                        : isOccupied
-                        ? "bg-amber-500 text-navy-950"
-                        : "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                    }">
-                      ${isWaitingBill ? "MINTA BILL!" : isOccupied ? "TERISI" : "KOSONG"}
-                    </span>
-                  </div>
-
-                  ${
-                    bill && bill.has_unread_qr_order
-                      ? `<div class="mt-2 px-2.5 py-1.5 rounded-xl bg-rose-600 text-white text-[11px] font-bold flex items-center gap-1.5 animate-pulse">
-                          <i data-lucide="qr-code" class="w-3.5 h-3.5"></i>
-                          <span>Pesanan Baru dari QR Meja!</span>
-                        </div>`
-                      : ""
-                  }
-
-                  <div class="mt-3 text-xs space-y-1">
-                    ${
-                      isOccupied
-                        ? `
-                      <div class="flex justify-between text-slate-500"><span>Tamu:</span> <b class="text-slate-800 dark:text-slate-200">${escapeHtml(bill.customer_name)} (${bill.pax} pax)</b></div>
-                      <div class="flex justify-between text-slate-500"><span>Durasi:</span> <b class="text-slate-800 dark:text-slate-200">${durationMin} menit</b></div>
-                      <div class="flex justify-between text-slate-500"><span>Menu:</span> <b class="text-slate-800 dark:text-slate-200">${bill.items_json.reduce((s, i) => s + i.qty, 0)} item</b></div>
-                      <div class="pt-2 mt-2 border-t border-amber-500/20 flex justify-between text-sm font-black text-amber-600 dark:text-amber-400">
-                        <span>Total Bill:</span>
-                        <span class="font-mono">${formatRp(bill.grand_total)}</span>
-                      </div>
-                    `
-                        : `
-                      <div class="py-5 text-center text-slate-400">
-                        <p class="text-xs font-medium">Kapasitas ${table.capacity} Kursi</p>
-                      </div>
-                    `
-                    }
-                  </div>
-                </div>
-
-                <div class="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-col gap-1.5">
-                  ${
-                    isOccupied
-                      ? `
-                    <div class="grid grid-cols-2 gap-1.5">
-                      <button type="button" onclick="window.fnbActions.checkoutBill('${bill.id}')" class="py-2 px-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold">
-                        Bayar / Kasir
-                      </button>
-                      <button type="button" onclick="window.fnbActions.openBillDetailModal('${bill.id}')" class="py-2 px-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-xs font-bold">
-                        Detail / Split
-                      </button>
-                    </div>
-                  `
-                      : `
-                    <button type="button" onclick="window.fnbActions.startOrderAtTable('${table.id}')" class="w-full py-2 px-3 rounded-xl bg-navy-900 hover:bg-navy-800 text-cyanbrand-400 text-xs font-extrabold">
-                      + Buka Pesanan Meja
-                    </button>
-                  `
-                  }
-                  <button type="button" onclick="window.fnbActions.showTableQrModal('${table.id}')" class="w-full py-1.5 px-2 rounded-lg text-[11px] font-semibold text-slate-400 hover:text-amber-500 flex items-center justify-center gap-1">
-                    <i data-lucide="qr-code" class="w-3.5 h-3.5"></i>
-                    <span>QR Self-Order Meja</span>
-                  </button>
-                </div>
-              </div>`;
-            })
-            .join("")}
-        </div>
-      </div>
-    `;
-
-    container.querySelectorAll(".btn-filter-area").forEach((btn) => {
-      btn.onclick = () => {
-        fnbState.activeArea = btn.getAttribute("data-area");
-        renderTablesView(container);
-        if (typeof safeIcons === "function") safeIcons();
-      };
-    });
-
-    const addBtn = document.getElementById("btn-fnb-add-table");
-    if (addBtn) addBtn.onclick = openAddTableModal;
-  }
-
-  function openAddTableModal() {
-    openModal(
-      `
-      <div class="p-6 space-y-4 text-xs">
-        <div class="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-          <h3 class="text-base font-extrabold">Tambah Meja Baru</h3>
-          <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
-        </div>
-        <div class="space-y-3">
-          <div>
-            <label class="block font-bold mb-1">Nomor / Nama Meja *</label>
-            <input type="text" id="new-table-number" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold" placeholder="Contoh: M-05 atau VIP-2">
-          </div>
-          <div>
-            <label class="block font-bold mb-1">Area / Zona</label>
-            <input type="text" id="new-table-area" value="Indoor AC" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800">
-          </div>
-          <div>
-            <label class="block font-bold mb-1">Kapasitas Kursi</label>
-            <input type="number" id="new-table-cap" value="4" min="1" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono font-bold">
-          </div>
-        </div>
-        <div class="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-          <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 font-bold">Batal</button>
-          <button type="button" id="btn-save-new-table" class="px-5 py-2 rounded-xl bg-amber-500 text-navy-950 font-extrabold">Simpan Meja</button>
-        </div>
-      </div>
-    `,
-      "max-w-md"
-    );
-
-    document.getElementById("btn-save-new-table").onclick = () => {
-      const num = document.getElementById("new-table-number").value.trim();
-      const area = document.getElementById("new-table-area").value.trim() || "Main Dining";
-      const cap = parseInt(document.getElementById("new-table-cap").value, 10) || 4;
-      if (!num) return;
-
-      const tenantId = getFnbTenantId();
-      const newTbl = {
-        id: "TBL-" + tenantId + "-" + Date.now(),
-        tenant_id: tenantId,
-        table_number: num,
-        area_name: area,
-        capacity: cap,
-        status: "KOSONG",
-        active_bill_id: null,
-        merged_into_table_id: null,
-        updated_at: new Date().toISOString()
-      };
-      fnbState.tables.push(newTbl);
-      saveFnbLocalCache();
-      syncTablesToCloud([newTbl]);
-      closeModal();
-      renderTablesView();
-    };
-  }
-
-  window.fnbActions = {
-    startOrderAtTable(tableId) {
-      fnbState.selectedTableId = tableId;
-      fnbState.activeBillIdForPos = null;
-      navigatePosTab("pos");
-      const tbl = fnbState.tables.find((t) => t.id === tableId);
-      if (tbl && typeof showToast === "function") {
-        showToast(`Pilih menu untuk Meja ${tbl.table_number}, lalu klik "Simpan ke Meja / KDS"`, "info");
-      }
-    },
-
-    checkoutBill(billId) {
-      const bill = fnbState.openBills.find((b) => b.id === billId && b.status === "OPEN");
-      if (!bill) return;
-
-      bill.has_unread_qr_order = false;
-      saveFnbLocalCache();
-
-      const mappedItems = (bill.items_json || []).map((item) => ({
-        productId: item.productId,
-        sku: item.sku || "FNB",
-        name: item.name,
-        price: Number(item.price) || 0,
-        cost: Number(item.cost) || 0,
-        qty: Number(item.qty) || 1,
-        promoPercent: Number(item.promoPercent) || 0,
-        manualDiscountPercent: Number(item.manualDiscountPercent) || 0,
-        note: item.note || ""
-      }));
-
-      setCoreCart(mappedItems);
-
-      try {
-        if (typeof cartCustomerName !== "undefined") {
-          cartCustomerName = `Meja ${bill.table_number} - ${bill.customer_name}`;
-        }
-      } catch (e) {}
-
-      fnbState.activeBillIdForPos = bill.id;
-      fnbState.splitPartialContext = null;
-      fnbState.selectedTableId = bill.table_id;
-
-      navigatePosTab("pos");
-      if (typeof showToast === "function") {
-        showToast(`Open Bill Meja ${bill.table_number} dimuat ke Kasir. Silakan klik "Bayar & Cetak Struk"!`, "success");
-      }
-    },
-
-    openSplitByItemModal(billId) {
-      const bill = fnbState.openBills.find((b) => b.id === billId && b.status === "OPEN");
-      if (!bill) return;
-
-      openModal(
-        `
-        <div class="p-6 max-h-[90vh] overflow-y-auto space-y-4 text-xs">
-          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
-            <div>
-              <span class="px-2 py-0.5 rounded bg-sky-500/20 text-sky-600 dark:text-sky-300 font-extrabold text-[10px]">SPLIT BILL PER ITEM</span>
-              <h3 class="text-base font-black mt-1">Pilih Menu yang Dibayar Terpisah • Meja ${escapeHtml(bill.table_number)}</h3>
-            </div>
-            <button type="button" onclick="window.fnbActions.openBillDetailModal('${bill.id}')" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
-          </div>
-
-          <p class="text-slate-500">Centang dan atur jumlah (Qty) menu yang akan dibayar sekarang. Sisa menu yang tidak dipilih akan tetap tersimpan di tagihan Meja ${escapeHtml(
-            bill.table_number
-          )}.</p>
-
-          <div class="divide-y divide-slate-200 dark:divide-slate-700 border border-slate-200 dark:border-slate-700 rounded-2xl overflow-hidden">
-            ${bill.items_json
-              .map(
-                (it, idx) => `
-              <div class="p-3.5 flex items-center justify-between gap-3 bg-white dark:bg-slate-900">
-                <label class="flex items-center gap-3 cursor-pointer flex-1 min-w-0">
-                  <input type="checkbox" class="split-item-chk w-4 h-4 accent-sky-600" data-idx="${idx}" data-price="${it.price}" />
-                  <div class="truncate">
-                    <div class="font-extrabold text-sm truncate">${escapeHtml(it.name)}</div>
-                    <div class="text-slate-400 font-mono">${formatRp(it.price)} / pcs (Tersedia: ${it.qty})</div>
-                  </div>
-                </label>
-                <div class="flex items-center gap-2 shrink-0">
-                  <span class="text-[11px] font-bold text-slate-400">Qty Bayar:</span>
-                  <input type="number" min="1" max="${it.qty}" value="${it.qty}" class="split-item-qty w-16 px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800 font-mono font-black text-center" data-idx="${idx}" />
-                </div>
-              </div>`
-              )
-              .join("")}
-          </div>
-
-          <div class="p-4 rounded-2xl bg-sky-500/10 border border-sky-500/30 flex items-center justify-between">
-            <span class="font-extrabold text-sky-800 dark:text-sky-200">Subtotal Item Dipilih:</span>
-            <span id="split-by-item-total" class="text-lg font-black font-mono text-sky-600 dark:text-sky-300">Rp 0</span>
-          </div>
-
-          <div class="flex justify-end gap-2 pt-2">
-            <button type="button" onclick="window.fnbActions.openBillDetailModal('${bill.id}')" class="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 font-bold">Kembali</button>
-            <button type="button" id="btn-confirm-split-by-item" class="px-5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-extrabold shadow-lg">
-              Bayar Item Terpilih di Kasir →
-            </button>
-          </div>
-        </div>
-      `,
-        "max-w-xl"
-      );
-
-      const recalcSplitSelection = () => {
-        let sum = 0;
-        document.querySelectorAll(".split-item-chk").forEach((chk) => {
-          if (!chk.checked) return;
-          const idx = Number(chk.dataset.idx);
-          const price = Number(chk.dataset.price || 0);
-          const qtyInp = document.querySelector(`.split-item-qty[data-idx="${idx}"]`);
-          const maxQ = Number(bill.items_json[idx]?.qty || 1);
-          const q = Math.max(1, Math.min(maxQ, parseInt(qtyInp?.value || "1", 10)));
-          if (qtyInp) qtyInp.value = q;
-          sum += price * q;
-        });
-        const totalEl = document.getElementById("split-by-item-total");
-        if (totalEl) totalEl.textContent = formatRp(sum);
-      };
-
-      document.querySelectorAll(".split-item-chk, .split-item-qty").forEach((el) => {
-        el.addEventListener("change", recalcSplitSelection);
-        el.addEventListener("input", recalcSplitSelection);
-      });
-
-      document.getElementById("btn-confirm-split-by-item")?.addEventListener("click", () => {
-        const selectedItems = [];
-        const cartSlice = [];
-
-        document.querySelectorAll(".split-item-chk").forEach((chk) => {
-          if (!chk.checked) return;
-          const idx = Number(chk.dataset.idx);
-          const origItem = bill.items_json[idx];
-          if (!origItem) return;
-          const qtyInp = document.querySelector(`.split-item-qty[data-idx="${idx}"]`);
-          const payQty = Math.max(1, Math.min(Number(origItem.qty), parseInt(qtyInp?.value || "1", 10)));
-
-          selectedItems.push({ idx, qty: payQty });
-          cartSlice.push({
-            productId: origItem.productId,
-            sku: origItem.sku || "FNB",
-            name: origItem.name,
-            price: Number(origItem.price) || 0,
-            cost: Number(origItem.cost) || 0,
-            qty: payQty,
-            promoPercent: Number(origItem.promoPercent) || 0,
-            manualDiscountPercent: Number(origItem.manualDiscountPercent) || 0,
-            note: origItem.note || ""
-          });
-        });
-
-        if (!cartSlice.length) {
-          if (typeof showToast === "function") showToast("Pilih minimal 1 menu untuk Split Bill!", "warning");
-          return;
-        }
-
-        setCoreCart(cartSlice);
-        fnbState.activeBillIdForPos = null;
-        fnbState.splitPartialContext = { parentBillId: bill.id, selectedItems };
-        fnbState.selectedTableId = bill.table_id;
-
-        try {
-          if (typeof cartCustomerName !== "undefined") {
-            cartCustomerName = `Split Meja ${bill.table_number} - ${bill.customer_name}`;
-          }
-        } catch (e) {}
-
-        closeModal();
-        navigatePosTab("pos");
-        if (typeof showToast === "function") {
-          showToast(`Item Split Bill Meja ${bill.table_number} siap dibayar di Kasir!`, "info");
-        }
-      });
-    },
-
-    openBillDetailModal(billId) {
-      const bill = fnbState.openBills.find((b) => b.id === billId && b.status === "OPEN");
-      if (!bill) return;
-
-      bill.has_unread_qr_order = false;
-      const hostTbl = fnbState.tables.find((t) => t.id === bill.table_id);
-      if (hostTbl && hostTbl.status === "MENUNGGU_BILL") {
-        hostTbl.status = "TERISI";
-      }
-      saveFnbLocalCache();
-
-      const emptyTables = fnbState.tables.filter(
-        (t) => t.status === "KOSONG" && !t.merged_into_table_id && t.id !== bill.table_id
-      );
-
-      openModal(
-        `
-        <div class="p-6 max-h-[90vh] overflow-y-auto space-y-4 text-xs">
-          <div class="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-            <div>
-              <h3 class="text-base font-extrabold">Open Bill Meja ${escapeHtml(bill.table_number)} • ${escapeHtml(bill.customer_name)}</h3>
-              <p class="text-[11px] text-slate-400">Sumber: ${bill.source === "QR_SELF_ORDER" ? "QR Self-Order Pelanggan" : "Kasir POS"}</p>
-            </div>
-            <button type="button" onclick="closeModal(); renderTablesView();" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
-          </div>
-
-          <div class="space-y-2">
-            <div class="font-bold uppercase text-[10px] text-slate-400">Rincian Menu Dipesan</div>
-            <div class="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden">
-              ${bill.items_json
-                .map(
-                  (it, idx) => `
-                <div class="p-3 flex items-center justify-between gap-2">
-                  <div>
-                    <div class="font-bold">${escapeHtml(it.name)}</div>
-                    ${it.note ? `<div class="text-[11px] text-amber-500">Catatan: ${escapeHtml(it.note)}</div>` : ""}
-                    <div class="text-slate-400 font-mono">${formatRp(it.price)} x ${it.qty}</div>
-                  </div>
-                  <div class="flex items-center gap-3">
-                    <span class="font-mono font-extrabold">${formatRp(it.price * it.qty)}</span>
-                    <button type="button" onclick="window.fnbActions.removeBillItem('${bill.id}', ${idx})" class="text-rose-500 hover:text-rose-600 font-bold" title="Hapus Item">✕</button>
-                  </div>
-                </div>`
-                )
-                .join("")}
-            </div>
-          </div>
-
-          <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1">
-            <div class="flex justify-between text-slate-500"><span>Subtotal</span><span class="font-mono">${formatRp(bill.subtotal)}</span></div>
-            <div class="flex justify-between text-slate-500"><span>Service Charge</span><span class="font-mono">${formatRp(bill.service_amount)}</span></div>
-            <div class="flex justify-between text-slate-500"><span>Pajak (PB1/PPN)</span><span class="font-mono">${formatRp(bill.tax_amount)}</span></div>
-            <div class="flex justify-between text-sm font-black pt-1.5 border-t border-slate-200 dark:border-slate-700">
-              <span>Grand Total</span><span class="font-mono text-amber-500">${formatRp(bill.grand_total)}</span>
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-            <div class="p-3 rounded-xl border border-amber-500/30 bg-amber-500/5 space-y-2">
-              <div class="font-bold text-amber-600 dark:text-amber-300">Pindah Meja (Transfer)</div>
-              <select id="fnb-transfer-table-select" class="w-full px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
-                <option value="">-- Meja Tujuan --</option>
-                ${emptyTables.map((t) => `<option value="${t.id}">Meja ${escapeHtml(t.table_number)}</option>`).join("")}
-              </select>
-              <button type="button" onclick="window.fnbActions.transferTable('${bill.id}')" class="w-full py-1.5 rounded-lg bg-amber-500 text-navy-950 font-extrabold">Pindahkan</button>
-            </div>
-
-            <div class="p-3 rounded-xl border border-purple-500/30 bg-purple-500/5 space-y-2">
-              <div class="font-bold text-purple-600 dark:text-purple-300">Gabung Meja (Merge)</div>
-              <select id="fnb-merge-table-select" class="w-full px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
-                <option value="">-- Meja Tambahan --</option>
-                ${emptyTables.map((t) => `<option value="${t.id}">Meja ${escapeHtml(t.table_number)}</option>`).join("")}
-              </select>
-              <button type="button" onclick="window.fnbActions.mergeTable('${bill.id}')" class="w-full py-1.5 rounded-lg bg-purple-600 text-white font-bold">Gabungkan</button>
-            </div>
-
-            <div class="p-3 rounded-xl border border-sky-500/30 bg-sky-500/5 space-y-2">
-              <div class="font-bold text-sky-600 dark:text-sky-300">Split Bill (Pisah Tagihan)</div>
-              <div class="flex gap-1.5">
-                <input type="number" id="fnb-split-pax" min="2" max="20" value="2" class="w-14 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold">
-                <button type="button" onclick="window.fnbActions.calculateSplitEqual('${bill.id}')" class="flex-1 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 font-bold">Bagi Rata</button>
-              </div>
-              <button type="button" onclick="window.fnbActions.openSplitByItemModal('${bill.id}')" class="w-full py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-extrabold">
-                Split Per Item →
-              </button>
-              <p id="fnb-split-result" class="text-[10px] font-bold text-sky-500"></p>
-            </div>
-          </div>
-
-          <div class="flex flex-wrap justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-            <button type="button" onclick="window.fnbActions.voidOpenBill('${bill.id}')" class="px-3.5 py-2 rounded-xl font-bold text-rose-500 hover:bg-rose-500/10 border border-rose-500/30">
-              Kosongkan Meja
-            </button>
-            <button type="button" onclick="closeModal(); window.fnbActions.checkoutBill('${bill.id}');" class="px-5 py-2 rounded-xl font-extrabold bg-emerald-600 hover:bg-emerald-500 text-white shadow">
-              Lanjut Bayar di Kasir
-            </button>
-          </div>
-        </div>
-      `,
-        "max-w-2xl"
-      );
-    },
-
-    removeBillItem(billId, idx) {
-      const bill = fnbState.openBills.find((b) => b.id === billId);
-      if (!bill) return;
-      bill.items_json.splice(idx, 1);
-      recalculateOpenBillTotals(bill);
-      bill.updated_at = new Date().toISOString();
-      saveFnbLocalCache();
-      syncFnbToCloud(bill, null);
-      this.openBillDetailModal(billId);
-    },
-
-    transferTable(billId) {
-      const targetTableId = document.getElementById("fnb-transfer-table-select")?.value;
-      if (!targetTableId) return;
-      const bill = fnbState.openBills.find((b) => b.id === billId);
-      const oldTable = fnbState.tables.find((t) => t.id === bill?.table_id);
-      const newTable = fnbState.tables.find((t) => t.id === targetTableId);
-      if (!bill || !newTable) return;
-
-      if (oldTable) {
-        oldTable.status = "KOSONG";
-        oldTable.active_bill_id = null;
-        oldTable.updated_at = new Date().toISOString();
-      }
-
-      newTable.status = "TERISI";
-      newTable.active_bill_id = bill.id;
-      newTable.updated_at = new Date().toISOString();
-
-      bill.table_id = newTable.id;
-      bill.table_number = newTable.table_number;
-      bill.updated_at = new Date().toISOString();
-
-      saveFnbLocalCache();
-      syncFnbToCloud(bill, null);
-      closeModal();
-      renderTablesView();
-      if (typeof showToast === "function") {
-        showToast(`Bill berhasil dipindahkan ke Meja ${newTable.table_number}!`, "success");
-      }
-    },
-
-    mergeTable(billId) {
-      const targetTableId = document.getElementById("fnb-merge-table-select")?.value;
-      if (!targetTableId) return;
-      const bill = fnbState.openBills.find((b) => b.id === billId);
-      const targetTable = fnbState.tables.find((t) => t.id === targetTableId);
-      if (!bill || !targetTable) return;
-
-      targetTable.status = "TERISI";
-      targetTable.merged_into_table_id = bill.table_id;
-      targetTable.active_bill_id = bill.id;
-      targetTable.updated_at = new Date().toISOString();
-
-      bill.merged_tables = bill.merged_tables || [];
-      if (!bill.merged_tables.includes(targetTable.id)) {
-        bill.merged_tables.push(targetTable.id);
-      }
-      bill.updated_at = new Date().toISOString();
-
-      saveFnbLocalCache();
-      syncFnbToCloud(bill, null);
-      this.openBillDetailModal(billId);
-    },
-
-    calculateSplitEqual(billId) {
-      const bill = fnbState.openBills.find((b) => b.id === billId);
-      const pax = parseInt(document.getElementById("fnb-split-pax").value, 10) || 2;
-      if (!bill || pax < 2) return;
-      const perPerson = Math.ceil(bill.grand_total / pax);
-      document.getElementById("fnb-split-result").textContent = `${pax} Pax = ${formatRp(perPerson)} / org`;
-    },
-
-    voidOpenBill(billId) {
-      const bill = fnbState.openBills.find((b) => b.id === billId);
-      if (!bill) return;
-      bill.status = "VOID";
-      bill.updated_at = new Date().toISOString();
-
-      postVoidSpoilageJournal(bill);
-
-      fnbState.tables.forEach((t) => {
-        if (t.active_bill_id === billId || t.id === bill.table_id || (bill.merged_tables || []).includes(t.id)) {
-          t.status = "KOSONG";
-          t.active_bill_id = null;
-          t.merged_into_table_id = null;
-          t.updated_at = new Date().toISOString();
-        }
-      });
-
-      saveFnbLocalCache();
-      syncFnbToCloud(bill, null);
-      closeModal();
-      renderTablesView();
-    },
-
-    showTableQrModal(tableId) {
-      const table = fnbState.tables.find((t) => t.id === tableId);
-      if (!table) return;
-      const st = getCoreAppState();
-      const storeName = st?.config?.storeName || "ARTUR POS";
-      const baseUrl = window.location.origin + window.location.pathname;
-      const qrUrl = `${baseUrl}?mode=qr&tenant=${encodeURIComponent(getFnbTenantId())}&table=${encodeURIComponent(
-        table.table_number
-      )}`;
-      const qrImageApi = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&margin=10&data=${encodeURIComponent(qrUrl)}`;
-
-      openModal(
-        `
-        <div class="p-6 text-center space-y-4">
-          <div class="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-            <h3 class="text-sm font-extrabold">QR Self-Order • Meja ${escapeHtml(table.table_number)}</h3>
-            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
-          </div>
-          <div class="inline-block p-3 bg-white rounded-2xl border-2 border-slate-200 shadow-xs">
-            <img id="qr-preview-img" src="${qrImageApi}" alt="QR Meja ${escapeHtml(table.table_number)}" class="w-48 h-48 mx-auto">
-          </div>
-          <div>
-            <p class="text-sm font-bold">Scan untuk Pesan Menu Mandiri</p>
-            <p class="text-xs text-slate-400 mt-1">Pelanggan melihat katalog menu lengkap dengan foto, pilih add-on, dan memanggil pelayan dari HP.</p>
-          </div>
-          <div class="flex gap-2">
-            <a href="${qrUrl}" target="_blank" class="flex-1 py-2.5 px-3 rounded-xl bg-amber-500 text-navy-950 text-xs font-extrabold">
-              Simulasi HP Tamu
-            </a>
-            <button type="button" onclick="window.fnbActions.printTableQrCard('${escapeHtml(storeName)}', '${escapeHtml(
-          table.table_number
-        )}', '${escapeHtml(table.area_name || "")}', '${qrImageApi}')" class="py-2.5 px-4 rounded-xl bg-navy-900 text-cyanbrand-400 text-xs font-extrabold">
-              🖨️ Cetak Kartu QR
-            </button>
-          </div>
-        </div>
-      `,
-        "max-w-sm"
-      );
-    },
-
-    printTableQrCard(storeName, tableNumber, areaName, qrImageUrl) {
-      const printWin = window.open("", "_blank", "width=460,height=640");
-      if (!printWin) {
-        if (typeof showToast === "function") {
-          showToast("Pop-up diblokir browser. Izinkan pop-up untuk mencetak QR Meja.", "warning");
-        }
-        return;
-      }
-
-      printWin.document.open();
-      printWin.document.write(`
-        <!DOCTYPE html>
-        <html lang="id">
-        <head>
-          <meta charset="UTF-8" />
-          <title>Cetak QR Meja ${escapeHtml(tableNumber)}</title>
-          <style>
-            * { box-sizing: border-box; font-family: 'Segoe UI', Arial, sans-serif; }
-            body {
-              margin: 0;
-              padding: 24px;
-              display: flex;
-              justify-content: center;
-              align-items: center;
-              min-height: 100vh;
-              background: #ffffff;
-              color: #0f172a;
-            }
-            .qr-card {
-              width: 320px;
-              border: 3px solid #0f172a;
-              border-radius: 24px;
-              padding: 24px 20px;
-              text-align: center;
-              background: #ffffff;
-            }
-            .store-title {
-              font-size: 13px;
-              font-weight: 800;
-              text-transform: uppercase;
-              letter-spacing: 1.5px;
-              color: #d97706;
-              margin-bottom: 4px;
-            }
-            .table-badge {
-              display: inline-block;
-              background: #0f172a;
-              color: #ffffff;
-              font-size: 26px;
-              font-weight: 900;
-              padding: 6px 22px;
-              border-radius: 14px;
-              margin: 8px 0 4px;
-            }
-            .area-sub {
-              font-size: 12px;
-              color: #64748b;
-              font-weight: 600;
-              margin-bottom: 16px;
-            }
-            .qr-box {
-              border: 2px dashed #cbd5e1;
-              border-radius: 18px;
-              padding: 14px;
-              display: inline-block;
-              background: #ffffff;
-            }
-            .qr-box img {
-              width: 220px;
-              height: 220px;
-              display: block;
-            }
-            .scan-cta {
-              margin-top: 16px;
-              font-size: 15px;
-              font-weight: 900;
-              color: #0f172a;
-            }
-            .scan-desc {
-              margin-top: 4px;
-              font-size: 11px;
-              color: #475569;
-              line-height: 1.4;
-            }
-            @media print {
-              body { padding: 0; min-height: auto; }
-              .qr-card { box-shadow: none; margin: 0 auto; }
-            }
-          </style>
-        </head>
-        <body>
-          <div class="qr-card">
-            <div class="store-title">${escapeHtml(storeName)}</div>
-            <div class="table-badge">MEJA ${escapeHtml(tableNumber)}</div>
-            <div class="area-sub">${escapeHtml(areaName || "Dine-In Area")}</div>
-            <div class="qr-box">
-              <img id="printable-qr-img" src="${qrImageUrl}" alt="QR Meja ${escapeHtml(tableNumber)}" />
-            </div>
-            <div class="scan-cta">📱 SCAN UNTUK PESAN MENU</div>
-            <div class="scan-desc">Arahkan kamera HP Anda ke kode QR di atas untuk melihat menu, memesan makanan, atau memanggil pelayan.</div>
-          </div>
-          <script>
-            (function() {
-              var img = document.getElementById('printable-qr-img');
-              var printed = false;
-              function doPrint() {
-                if (printed) return;
-                printed = true;
-                setTimeout(function() {
-                  window.focus();
-                  window.print();
-                }, 250);
-              }
-              if (img.complete && img.naturalWidth > 0) {
-                doPrint();
-              } else {
-                img.onload = doPrint;
-                img.onerror = doPrint;
-                setTimeout(doPrint, 2500);
-              }
-            })();
-          <\/script>
-        </body>
-        </html>
-      `);
-      printWin.document.close();
-    }
-  };
-
-  // ==========================================================================
-  // 7. KITCHEN DISPLAY SYSTEM (KDS) REAL-TIME + STANDALONE TABLET MODE
-  // ==========================================================================
-  function renderKdsView(container) {
-    if (!container) container = document.getElementById("module-container");
-    if (!container) return;
-
-    const tenantId = getFnbTenantId();
-    const baseUrl = window.location.origin + window.location.pathname;
-    const stationFilter = fnbState.kdsStationFilter || "ALL";
-    const standaloneKdsUrl =
-      stationFilter === "ALL"
-        ? `${baseUrl}?kds_tenant=${encodeURIComponent(tenantId)}`
-        : `${baseUrl}?kds_tenant=${encodeURIComponent(tenantId)}&station=${encodeURIComponent(stationFilter)}`;
-
-    const activeOrders = fnbState.kdsOrders.filter((o) => {
-      if (o.status === "SELESAI") return false;
-      if (stationFilter === "ALL") return true;
-      return (o.station || "KITCHEN").toUpperCase() === stationFilter;
-    });
-    const completedOrders = fnbState.kdsOrders.filter((o) => o.status === "SELESAI").slice(0, 8);
-
-    const stationsList = [
-      { id: "ALL", label: "Semua Stasiun" },
-      { id: "KITCHEN", label: "🍳 Kitchen (Dapur)" },
-      { id: "BAR", label: "🍹 Bar / Barista" },
-      { id: "PASTRY", label: "🥐 Pastry / Dessert" }
-    ];
-
-    container.innerHTML = `
-      <div class="space-y-4">
-        <div class="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div>
-            <h3 class="text-base font-extrabold flex items-center gap-2">
-              <i data-lucide="flame" class="w-5 h-5 text-rose-500"></i>
-              <span>Multi-Station Kitchen Display System (KDS)</span>
-            </h3>
-            <p class="text-xs text-slate-400 mt-0.5">Tiket pesanan otomatis terpisah ke stasiun Kitchen, Barista, dan Pastry.</p>
-          </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="px-3.5 py-1.5 rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-400 text-xs font-extrabold">
-              Antrian (${stationFilter}): ${activeOrders.length} Tiket
-            </span>
-            <a href="${standaloneKdsUrl}" target="_blank" class="px-3.5 py-1.5 rounded-xl bg-navy-900 text-cyanbrand-400 text-xs font-bold">
-              Buka Tablet ${stationFilter} ↗
-            </a>
-          </div>
-        </div>
-
-        <div class="flex items-center gap-2 overflow-x-auto pb-1">
-          ${stationsList
-            .map((stItem) => {
-              const isAct = stationFilter === stItem.id;
-              return `<button type="button" onclick="window.kdsActions.setStationFilter('${stItem.id}')" class="px-3.5 py-1.5 rounded-xl text-xs font-extrabold shrink-0 transition ${
-                isAct
-                  ? "bg-rose-600 text-white shadow"
-                  : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800"
-              }">${stItem.label}</button>`;
-            })
-            .join("")}
-        </div>
-
-        ${
-          activeOrders.length === 0
-            ? `
-          <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-12 text-center">
-            <i data-lucide="check-circle-2" class="w-10 h-10 text-emerald-500 mx-auto mb-2 opacity-60"></i>
-            <h4 class="text-sm font-bold">Tidak Ada Antrian Pesanan di Dapur</h4>
-            <p class="text-xs text-slate-400 mt-1">Pesanan baru dari Kasir maupun QR Meja akan muncul otomatis di layar ini.</p>
-          </div>
-        `
-            : `
-          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            ${activeOrders.map((ticket) => buildKdsTicketHtml(ticket)).join("")}
-          </div>
-        `
-        }
-
-        ${
-          completedOrders.length > 0
-            ? `
-          <div class="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800">
-            <h4 class="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3">Baru Saja Selesai Disajikan</h4>
-            <div class="flex flex-wrap gap-2">
-              ${completedOrders
-                .map(
-                  (c) => `
-                <span class="px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                  Meja ${escapeHtml(c.table_number)} (${escapeHtml(c.order_number)})
-                </span>`
-                )
-                .join("")}
-            </div>
-          </div>
-        `
-            : ""
-        }
-      </div>
-    `;
-  }
-
-  function buildKdsTicketHtml(ticket) {
-    const elapsedSec = Math.max(0, Math.floor((Date.now() - new Date(ticket.created_at).getTime()) / 1000));
-    const mins = String(Math.floor(elapsedSec / 60)).padStart(2, "0");
-    const secs = String(elapsedSec % 60).padStart(2, "0");
-    const isOverdue = elapsedSec >= (ticket.target_minutes || 12) * 60;
-    const isCooking = ticket.status === "DIMASAK";
-
-    return `
-      <div class="rounded-2xl border-2 overflow-hidden flex flex-col justify-between bg-white dark:bg-slate-900 shadow-sm ${
-        isOverdue ? "border-rose-500" : isCooking ? "border-amber-400" : "border-slate-300 dark:border-slate-700"
-      }">
-        <div>
-          <div class="px-4 py-3 flex items-center justify-between ${
-            isOverdue ? "bg-rose-600 text-white" : isCooking ? "bg-amber-500 text-navy-950" : "bg-navy-900 text-white"
-          }">
-            <div>
-              <div class="flex items-center gap-1.5">
-                <span class="text-[10px] font-bold opacity-85">${escapeHtml(ticket.order_number)} • ${escapeHtml(ticket.order_type)}</span>
-                <span class="px-1.5 py-0.5 rounded bg-white/20 text-[9px] font-black uppercase">${escapeHtml(ticket.station || "KITCHEN")}</span>
-              </div>
-              <h4 class="text-lg font-black">Meja ${escapeHtml(ticket.table_number)}</h4>
-            </div>
-            <span class="kds-live-clock px-2.5 py-1 rounded-lg bg-black/20 text-xs font-mono font-black" data-created="${ticket.created_at}">
-              ${mins}:${secs}
-            </span>
-          </div>
-
-          ${
-            ticket.notes
-              ? `<div class="px-4 py-2 bg-amber-500/15 border-b border-amber-500/20 text-xs font-bold text-amber-700 dark:text-amber-300">
-                  Catatan: ${escapeHtml(ticket.notes)}
-                </div>`
-              : ""
-          }
-
-          <div class="p-4 divide-y divide-slate-100 dark:divide-slate-800">
-            ${(ticket.items_json || [])
-              .map(
-                (it) => `
-              <div class="py-2 first:pt-0 last:pb-0">
-                <p class="text-sm font-bold"><span class="text-rose-500 font-black">${it.qty}x</span> ${escapeHtml(it.name)}</p>
-                ${it.note ? `<p class="text-xs text-amber-500 font-medium">+ ${escapeHtml(it.note)}</p>` : ""}
-              </div>`
-              )
-              .join("")}
-          </div>
-        </div>
-
-        <div class="p-3 bg-slate-50 dark:bg-slate-800/60 border-t border-slate-100 dark:border-slate-800">
-          ${
-            ticket.status === "ANTRI"
-              ? `<button type="button" onclick="window.kdsActions.updateStatus('${ticket.id}', 'DIMASAK')" class="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-navy-950 text-xs font-black uppercase tracking-wide">
-                  Mulai Masak
-                </button>`
-              : `<button type="button" onclick="window.kdsActions.updateStatus('${ticket.id}', 'SELESAI')" class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black uppercase tracking-wide">
-                  Selesai / Siap Saji
-                </button>`
-          }
-        </div>
-      </div>
-    `;
-  }
-
-  window.kdsActions = {
-    setStationFilter(stationId) {
-      fnbState.kdsStationFilter = stationId || "ALL";
-      renderKdsView();
-      if (typeof safeIcons === "function") safeIcons();
-    },
-
-    updateStatus(kdsId, newStatus) {
-      const ticket = fnbState.kdsOrders.find((k) => k.id === kdsId);
-      if (!ticket) return;
-      ticket.status = newStatus;
-      if (newStatus === "DIMASAK") ticket.started_at = new Date().toISOString();
-      if (newStatus === "SELESAI") ticket.completed_at = new Date().toISOString();
-
-      saveFnbLocalCache();
-      syncFnbToCloud(null, ticket);
-
-      if (document.getElementById("standalone-kds-root")) {
-        renderStandaloneKdsBoard();
-      } else {
-        renderKdsView();
-      }
-    }
-  };
-
-  function startKdsLiveTimer() {
-    if (fnbState.kdsTimerInterval) clearInterval(fnbState.kdsTimerInterval);
-    fnbState.kdsTimerInterval = setInterval(() => {
-      document.querySelectorAll(".kds-live-clock").forEach((el) => {
-        const created = new Date(el.dataset.created).getTime();
-        if (!created) return;
-        const sec = Math.max(0, Math.floor((Date.now() - created) / 1000));
-        const m = String(Math.floor(sec / 60)).padStart(2, "0");
-        const s = String(sec % 60).padStart(2, "0");
-        el.textContent = `${m}:${s}`;
-      });
-    }, 1000);
-  }
-
-  async function launchStandaloneKdsScreen(tenantId, stationFilter) {
-    ["login-screen", "license-lock-screen", "main-app"].forEach((id) => {
-      document.getElementById(id)?.classList.add("hidden");
-    });
-
-    const cleanTenant = String(tenantId || "").trim().toUpperCase().replace(/^TENANT_/, "");
-    fnbState.kdsStationFilter = (stationFilter || "ALL").toUpperCase();
-
-    let root = document.getElementById("standalone-kds-root");
-    if (!root) {
-      root = document.createElement("div");
-      root.id = "standalone-kds-root";
-      root.className = "min-h-screen bg-slate-950 text-white p-4 md:p-6";
-      document.body.appendChild(root);
-    }
-
-    await pullFnbFromCloud(cleanTenant);
-    startKdsLiveTimer();
-
-    setInterval(async () => {
-      await pullFnbFromCloud(cleanTenant);
-      renderStandaloneKdsBoard();
+  function startFnbBackgroundPolling() {
+    if (fnbState.pollingInterval) clearInterval(fnbState.pollingInterval);
+    fnbState.pollingInterval = setInterval(() => {
+      checkFnbTenantChangeAndResync();
+      pullFnbFromCloud();
+      updateSidebarBadges();
     }, 4000);
+  }
 
-    const sb = getSupaClient();
-    if (sb) {
-      try {
-        sb.channel("standalone-kds-" + cleanTenant)
-          .on(
-            "postgres_changes",
-            { event: "*", schema: "public", table: "artur_kds_orders", filter: `tenant_id=eq.${cleanTenant}` },
-            async () => {
-              playFnbNotificationBell();
-              await pullFnbFromCloud(cleanTenant);
-              renderStandaloneKdsBoard();
-            }
-          )
-          .subscribe();
-      } catch (e) {}
+  function initArturFnbModule() {
+    if (fnbState.initialized) return;
+    fnbState.initialized = true;
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("qr_table")) {
+      launchCustomerQrOrderScreen();
+      return;
     }
 
-    renderStandaloneKdsBoard();
-  }
+    fnbState.activeTenantId = getFnbTenantId();
+    loadFnbLocalCache();
+    ensureFnbAccountingCoa();
+    ensureCrmLoyaltyStore();
+    syncHybridModeWithLicense();
+    setupAudioAutoUnlock();
+    injectSidebarNavigation();
+    injectHybridModeHeaderControl();
+    hookCorePosFunctions();
+    startPersistentDomWatcher();
+    setupFnbSupabaseRealtime();
 
-  function renderStandaloneKdsBoard() {
-    const root = document.getElementById("standalone-kds-root");
-    if (!root) return;
-    const stationFilter = fnbState.kdsStationFilter || "ALL";
-    const activeOrders = fnbState.kdsOrders.filter((o) => {
-      if (o.status === "SELESAI") return false;
-      if (stationFilter === "ALL") return true;
-      return (o.station || "KITCHEN").toUpperCase() === stationFilter;
+    pullFnbFromCloud().then(() => {
+      seedDefaultTablesIfEmpty();
+      updateSidebarBadges();
     });
 
-    root.innerHTML = `
-      <div class="max-w-7xl mx-auto space-y-5">
-        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-900 border border-slate-800 p-4 rounded-2xl">
-          <div>
-            <span class="px-2.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-black uppercase tracking-wider">KITCHEN DISPLAY SYSTEM • ${escapeHtml(
-              stationFilter
-            )}</span>
-            <h1 class="text-xl font-black mt-1">Antrian Pesanan Dapur (${activeOrders.length} Tiket)</h1>
-          </div>
-          <div class="flex items-center gap-2">
-            <button type="button" onclick="playFnbNotificationBell('ORDER')" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold">
-              🔔 Tes Suara Bel
-            </button>
-          </div>
-        </div>
-
-        ${
-          activeOrders.length === 0
-            ? `<div class="bg-slate-900 border border-slate-800 rounded-2xl p-16 text-center text-slate-400">
-                <div class="text-4xl mb-2">✅</div>
-                <p class="text-base font-extrabold text-white">Semua Pesanan Selesai!</p>
-                <p class="text-xs mt-1">Menunggu pesanan baru masuk secara real-time...</p>
-              </div>`
-            : `<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-slate-900 dark:text-white">
-                ${activeOrders.map((ticket) => buildKdsTicketHtml(ticket)).join("")}
-              </div>`
-        }
-      </div>
-    `;
+    startKdsLiveTimer();
+    startFnbBackgroundPolling();
   }
-
-  // ==========================================================================
-  // 8. HALAMAN SELF-ORDER PELANGGAN VIA QR MEJA (MOBILE CATALOG)
-  // ==========================================================================
-  async function launchCustomerQrOrderScreen(tenantId, tableNumber) {
-    ["login-screen", "license-lock-screen", "main-app"].forEach((id) => {
-      document.getElementById(id)?.classList.add("hidden");
-    });
-
-    const cleanTenant = String(tenantId || "").trim().toUpperCase().replace(/^TENANT_/, "");
-    const sb = getSupaClient();
-    let products = [];
-    let categories = [];
-    let storeName = "ARTUR POS MENU";
-
-    const localSt = getCoreAppState();
-    if (localSt && Array.isArray(localSt.products)) {
-      products = localSt.products;
-      categories = localSt.categories || [];
-      storeName = localSt.config?.storeName || storeName;
-    }
-
-    if (sb && cleanTenant) {
-      try {
-        const { data } = await sb
-          .from("artur_cloud_state")
-          .select("state_json")
-          .in("id", ["TENANT_" + cleanTenant, cleanTenant])
-          .limit(1)
-          .maybeSingle();
-
-        if (data?.state_json) {
-          products = data.state_json.products || products;
-          categories = data.state_json.categories || categories;
-          storeName = data.state_json.config?.storeName || storeName;
-        }
-      } catch (e) {}
-    }
-
-    const renderQrProductsGrid = () => {
-      const gridContainer = document.getElementById("qr-catalog-grid-wrapper");
-      const footerContainer = document.getElementById("qr-checkout-footer-wrapper");
-      if (!gridContainer) return;
-
-      const queryLower = fnbState.qrSearchQuery.trim().toLowerCase();
-      const filteredProds = products.filter((p) => {
-        const catObj = categories.find((c) => c.id === p.categoryId || c.id === p.classId);
-        const catMatch = fnbState.qrActiveCategory === "SEMUA" || (catObj && catObj.name === fnbState.qrActiveCategory);
-        const qMatch =
-          !queryLower ||
-          String(p.name || "").toLowerCase().includes(queryLower) ||
-          String(p.sku || "").toLowerCase().includes(queryLower) ||
-          String(p.description || "").toLowerCase().includes(queryLower);
-        return catMatch && qMatch;
-      });
-
-      gridContainer.innerHTML =
-        filteredProds.length === 0
-          ? `<div class="col-span-full bg-white rounded-2xl border border-slate-200 p-10 text-center text-slate-400">
-              <div class="text-3xl mb-2">🔍</div>
-              <p class="text-sm font-bold text-slate-600">Menu tidak ditemukan</p>
-              <p class="text-xs mt-1">Coba kata kunci pencarian lain atau pilih kategori "SEMUA".</p>
-            </div>`
-          : filteredProds
-              .map((p) => {
-                const inCartQty = fnbState.qrCart
-                  .filter((c) => c.productId === p.id)
-                  .reduce((s, c) => s + c.qty, 0);
-                const hasMods = Array.isArray(p.modifiers) && p.modifiers.length > 0;
-
-                return `
-                <div class="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs flex flex-col justify-between">
-                  <div>
-                    <div class="relative h-40 bg-slate-100 overflow-hidden">
-                      ${
-                        p.imageUrl
-                          ? `<img src="${p.imageUrl}" alt="${escapeHtml(p.name)}" class="w-full h-full object-cover" />`
-                          : `<div class="w-full h-full flex flex-col items-center justify-center text-slate-300">
-                              <span class="text-4xl">🍽️</span>
-                              <span class="text-[10px] font-bold mt-1">${escapeHtml(p.sku || "MENU")}</span>
-                            </div>`
-                      }
-                      ${
-                        p.isBestSeller
-                          ? `<span class="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full bg-amber-500 text-navy-950 text-[10px] font-black shadow">⭐ Favorit</span>`
-                          : ""
-                      }
-                      ${
-                        inCartQty > 0
-                          ? `<span class="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-full bg-emerald-600 text-white text-[10px] font-black shadow">${inCartQty}x di Keranjang</span>`
-                          : ""
-                      }
-                    </div>
-
-                    <div class="p-3.5 space-y-1">
-                      <h3 class="text-sm font-black text-slate-900 leading-snug">${escapeHtml(p.name)}</h3>
-                      ${
-                        p.description
-                          ? `<p class="text-[11px] text-slate-500 line-clamp-2 leading-relaxed">${escapeHtml(p.description)}</p>`
-                          : ""
-                      }
-                    </div>
-                  </div>
-
-                  <div class="px-3.5 pb-3.5 pt-2 flex items-center justify-between gap-2">
-                    <span class="text-sm font-black text-amber-600">${formatRp(p.price)}</span>
-                    <button type="button" onclick="window.qrCustomerActions.selectItem('${escapeHtml(String(p.id))}')" class="px-4 py-2 rounded-xl bg-navy-900 hover:bg-navy-800 text-white text-xs font-extrabold shadow-xs cursor-pointer">
-                      ${hasMods ? "+ Pilih Varian" : "+ Tambah"}
-                    </button>
-                  </div>
-                </div>`;
-              })
-              .join("");
-
-      if (footerContainer) {
-        const totalQty = fnbState.qrCart.reduce((s, i) => s + i.qty, 0);
-        const totalAmt = fnbState.qrCart.reduce((s, i) => s + i.price * i.qty, 0);
-        footerContainer.innerHTML =
-          totalQty > 0
-            ? `<div class="fixed bottom-4 inset-x-4 max-w-2xl mx-auto z-40">
-                <button type="button" onclick="window.qrCustomerActions.submitOrder('${escapeHtml(tenantId)}', '${escapeHtml(
-                tableNumber
-              )}')" class="w-full py-3.5 px-5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white shadow-2xl flex items-center justify-between font-black text-sm">
-                  <span>Kirim Pesanan (${totalQty} Item)</span>
-                  <span>${formatRp(totalAmt)} →</span>
-                </button>
-              </div>`
-            : "";
-      }
-    };
-
-    const renderQrCatalog = () => {
-      const catNames = ["SEMUA", ...new Set(categories.map((c) => c.name))];
-
-      let qrRoot = document.getElementById("qr-self-order-root");
-      if (!qrRoot) {
-        qrRoot = document.createElement("div");
-        qrRoot.id = "qr-self-order-root";
-        document.body.appendChild(qrRoot);
-      }
-
-      const currentGuestName = document.getElementById("qr-guest-name")?.value || `Tamu ${tableNumber}`;
-
-      qrRoot.innerHTML = `
-        <div class="min-h-screen bg-slate-50 text-slate-900 pb-32">
-          <header class="sticky top-0 z-30 bg-navy-900 text-white px-4 py-3.5 shadow-lg">
-            <div class="max-w-2xl mx-auto flex items-center justify-between gap-2">
-              <div>
-                <p class="text-[10px] uppercase tracking-wider text-amber-400 font-extrabold">DIGITAL SELF-ORDER MENU</p>
-                <h1 class="text-base font-black leading-tight">${escapeHtml(storeName)}</h1>
-              </div>
-              <div class="flex items-center gap-2">
-                <button type="button" onclick="window.qrCustomerActions.callWaiter('${escapeHtml(tenantId)}', '${escapeHtml(
-        tableNumber
-      )}')" class="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-extrabold shadow">
-                  🔔 Panggil / Minta Bill
-                </button>
-                <span class="px-3 py-1.5 rounded-xl bg-amber-500 text-navy-950 font-black text-xs">
-                  ${escapeHtml(tableNumber)}
-                </span>
-              </div>
-            </div>
-          </header>
-
-          <main class="max-w-2xl mx-auto p-4 space-y-4">
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs">
-              <div>
-                <label class="block text-[11px] font-bold text-slate-500 mb-1">Nama Pemesan</label>
-                <input type="text" id="qr-guest-name" value="${escapeHtml(
-                  currentGuestName
-                )}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold" />
-              </div>
-              <div>
-                <label class="block text-[11px] font-bold text-slate-500 mb-1">Cari Menu Favorit</label>
-                <input type="text" id="qr-search-input" value="${escapeHtml(
-                  fnbState.qrSearchQuery
-                )}" placeholder="Ketik nama makanan / minuman..." class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs" />
-              </div>
-            </div>
-
-            <div class="flex items-center gap-2 overflow-x-auto pb-1">
-              ${catNames
-                .map((cName) => {
-                  const active = fnbState.qrActiveCategory === cName;
-                  return `<button type="button" onclick="window.qrCustomerActions.setCategory('${escapeHtml(
-                    cName
-                  )}')" class="px-3.5 py-1.5 rounded-full text-xs font-extrabold shrink-0 transition ${
-                    active ? "bg-navy-900 text-amber-400 shadow" : "bg-white text-slate-600 border border-slate-200"
-                  }">${escapeHtml(cName)}</button>`;
-                })
-                .join("")}
-            </div>
-
-            <div id="qr-catalog-grid-wrapper" class="grid grid-cols-1 sm:grid-cols-2 gap-3.5"></div>
-          </main>
-
-          <div id="qr-checkout-footer-wrapper"></div>
-        </div>
-      `;
-
-      renderQrProductsGrid();
-
-      const searchInp = document.getElementById("qr-search-input");
-      if (searchInp) {
-        searchInp.addEventListener("input", (e) => {
-          fnbState.qrSearchQuery = e.target.value;
-          renderQrProductsGrid();
-        });
-      }
-    };
-
-    window.qrCustomerActions = {
-      setCategory(cat) {
-        fnbState.qrActiveCategory = cat;
-        renderQrCatalog();
-      },
-
-      selectItem(prodId) {
-        const prod = products.find((p) => String(p.id) === String(prodId));
-        if (!prod) return;
-
-        ensureStandaloneModalFallback();
-
-        if (Array.isArray(prod.modifiers) && prod.modifiers.length > 0) {
-          openModifierSelectionModal(prod, (configuredItem) => {
-            fnbState.qrCart.push(configuredItem);
-            renderQrProductsGrid();
-          });
-          return;
-        }
-
-        const ex = fnbState.qrCart.find((c) => String(c.productId) === String(prodId));
-        if (ex) ex.qty += 1;
-        else {
-          fnbState.qrCart.push({
-            productId: prod.id,
-            sku: prod.sku,
-            name: prod.name,
-            price: Number(prod.price),
-            cost: Number(prod.cost || 0),
-            qty: 1,
-            note: "Order QR"
-          });
-        }
-        renderQrProductsGrid();
-      },
-
-      selectItem(prodId) {
-        const prod = products.find((p) => String(p.id) === String(prodId));
-        if (!prod) return;
-
-        ensureStandaloneModalFallback();
-
-        if (Array.isArray(prod.modifiers) && prod.modifiers.length > 0) {
-          openModifierSelectionModal(prod, (configuredItem) => {
-            fnbState.qrCart.push(configuredItem);
-            renderQrCatalog();
-          });
-          return;
-        }
-
-        const ex = fnbState.qrCart.find((c) => String(c.productId) === String(prodId));
-        if (ex) ex.qty += 1;
-        else {
-          fnbState.qrCart.push({
-            productId: prod.id,
-            sku: prod.sku,
-            name: prod.name,
-            price: Number(prod.price),
-            cost: Number(prod.cost || 0),
-            qty: 1,
-            note: "Order QR"
-          });
-        }
-        renderQrCatalog();
-      },
-
-      async callWaiter(tId, tblNum) {
-        const sbClient = getSupaClient();
-        const cleanTenant = String(tId || "").trim().toUpperCase().replace(/^TENANT_/, "");
-        const cleanTbl = String(tblNum || "").trim();
-        const now = new Date().toISOString();
-        if (sbClient) {
-          try {
-            const { data: tblList } = await sbClient
-              .from("artur_tables")
-              .select("*")
-              .in("tenant_id", [cleanTenant, "TENANT_" + cleanTenant]);
-
-            const tbl = (tblList || []).find(
-              (t) => String(t.table_number || "").trim().toUpperCase() === cleanTbl.toUpperCase()
-            );
-
-            if (tbl) {
-              await sbClient
-                .from("artur_tables")
-                .update({ status: "MENUNGGU_BILL", updated_at: now })
-                .eq("id", tbl.id);
-            } else {
-              // Jika meja belum tercatat di artur_tables, buat record sementara agar kasir tetap mendapat notif suara & visual
-              await sbClient.from("artur_tables").upsert(
-                {
-                  id: "TBL-QR-" + cleanTenant + "-" + cleanTbl,
-                  tenant_id: cleanTenant,
-                  table_number: cleanTbl,
-                  area_name: "QR Self-Order",
-                  capacity: 4,
-                  status: "MENUNGGU_BILL",
-                  active_bill_id: null,
-                  merged_into_table_id: null,
-                  updated_at: now
-                },
-                { onConflict: "id" }
-              );
-            }
-          } catch (e) {}
-        }
-        playFnbNotificationBell("CALL_WAITER");
-        if (typeof showToast === "function") {
-          showToast(`🔔 Panggilan terkirim! Pelayan / Kasir akan segera menuju Meja ${tblNum}.`, "success");
-        }
-      },
-
-      async submitOrder(tId, tblNum) {
-        if (!fnbState.qrCart.length) return;
-        const guestName = document.getElementById("qr-guest-name")?.value.trim() || `Tamu ${tblNum}`;
-        const now = new Date().toISOString();
-        const cleanTenant = String(tId || "").trim().toUpperCase().replace(/^TENANT_/, "");
-        const cleanTbl = String(tblNum || "").trim();
-        const billId = "BILL-QR-" + Date.now();
-        const sub = fnbState.qrCart.reduce((s, i) => s + i.price * i.qty, 0);
-
-        let targetTableId = "TBL-QR-" + cleanTenant + "-" + cleanTbl;
-        const sbClient = getSupaClient();
-
-        if (sbClient) {
-          try {
-            const { data: tblList } = await sbClient
-              .from("artur_tables")
-              .select("*")
-              .in("tenant_id", [cleanTenant, "TENANT_" + cleanTenant]);
-
-            const existingTbl = (tblList || []).find(
-              (t) => String(t.table_number || "").trim().toUpperCase() === cleanTbl.toUpperCase()
-            );
-
-            if (existingTbl) {
-              targetTableId = existingTbl.id;
-              await sbClient
-                .from("artur_tables")
-                .update({ status: "TERISI", active_bill_id: billId, updated_at: now })
-                .eq("id", existingTbl.id);
-            } else {
-              await sbClient.from("artur_tables").upsert(
-                {
-                  id: targetTableId,
-                  tenant_id: cleanTenant,
-                  table_number: cleanTbl,
-                  area_name: "QR Self-Order",
-                  capacity: 4,
-                  status: "TERISI",
-                  active_bill_id: billId,
-                  merged_into_table_id: null,
-                  updated_at: now
-                },
-                { onConflict: "id" }
-              );
-            }
-          } catch (e) {}
-        }
-
-        const billPayload = {
-          id: billId,
-          tenant_id: cleanTenant,
-          table_id: targetTableId,
-          table_number: cleanTbl,
-          customer_name: guestName,
-          pax: 2,
-          status: "OPEN",
-          source: "QR_SELF_ORDER",
-          has_unread_qr_order: true,
-          items_json: fnbState.qrCart,
-          subtotal: sub,
-          tax_amount: 0,
-          service_amount: 0,
-          grand_total: sub,
-          merged_tables: [],
-          opened_at: now,
-          updated_at: now
-        };
-
-        const kdsPayloads = createMultiStationKdsTickets({
-          tenantId: cleanTenant,
-          billId: billId,
-          tableNumber: cleanTbl,
-          orderType: "QR_ORDER",
-          items: fnbState.qrCart,
-          notes: "Self-Order QR: " + guestName,
-          now
-        });
-
-        if (sbClient) {
-          try {
-            await Promise.all([
-              sbClient.from("artur_open_bills").upsert(billPayload, { onConflict: "id" }),
-              kdsPayloads.length
-                ? sbClient.from("artur_kds_orders").upsert(kdsPayloads, { onConflict: "id" })
-                : Promise.resolve()
-            ]);
-          } catch (e) {}
-        }
-
-        loadFnbLocalCache();
-        fnbState.openBills.unshift(billPayload);
-        kdsPayloads.forEach((k) => fnbState.kdsOrders.unshift(k));
-        const localTbl = fnbState.tables.find(
-          (t) => String(t.table_number || "").trim().toUpperCase() === cleanTbl.toUpperCase()
-        );
-        if (localTbl) {
-          localTbl.status = "TERISI";
-          localTbl.active_bill_id = billId;
-        }
-        saveFnbLocalCache();
-
-        fnbState.qrCart = [];
-        const qrRoot = document.getElementById("qr-self-order-root");
-        if (qrRoot) {
-          qrRoot.innerHTML = `
-            <div class="min-h-screen bg-emerald-600 text-white flex flex-col items-center justify-center p-6 text-center space-y-4">
-              <div class="w-16 h-16 rounded-full bg-white text-emerald-600 flex items-center justify-center text-3xl font-black shadow-lg">✓</div>
-              <h1 class="text-2xl font-black">Pesanan Terkirim ke Dapur!</h1>
-              <p class="text-sm opacity-95 max-w-sm">Terima kasih <b>${escapeHtml(guestName)}</b>. Mohon tunggu sejenak di <b>${escapeHtml(
-            tblNum
-          )}</b>, pesanan Anda sedang disiapkan.</p>
-              <button type="button" onclick="location.reload()" class="px-5 py-2.5 rounded-xl bg-navy-900 text-white text-xs font-extrabold shadow">
-                Pesan Menu Tambahan
-              </button>
-            </div>
-          `;
-        }
-      }
-    };
-
-    renderQrCatalog();
-  }
-
-  function escapeHtml(str) {
-    return String(str || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  }
-
-  // ==========================================================================
-  // 9. HALAMAN MANAJEMEN CRM LOYALTY MEMBER & POIN
-  // ==========================================================================
-  function renderCrmMembersView(container) {
-    if (!container) container = document.getElementById("module-container");
-    if (!container) return;
-
-    const st = getCoreAppState();
-    const members = st?.members || [];
-    const cfg = st?.loyaltyConfig || { earnRateRp: 10000, pointValueRp: 500 };
-
-    container.innerHTML = `
-      <div class="space-y-4 text-xs">
-        <div class="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div>
-            <h3 class="text-base font-extrabold flex items-center gap-2">
-              <i data-lucide="award" class="w-5 h-5 text-emerald-500"></i>
-              <span>CRM Loyalty Member &amp; Pengaturan Poin Belanja</span>
-            </h3>
-            <p class="text-slate-400 mt-0.5">Kelola database member, poin belanja otomatis, serta pengaturan nilai tukar poin.</p>
-          </div>
-          <button type="button" id="btn-crm-new-member" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold flex items-center gap-1.5 shadow">
-            <i data-lucide="user-plus" class="w-4 h-4"></i>
-            <span>Daftarkan Member Baru</span>
-          </button>
-        </div>
-
-        <div class="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
-          <div>
-            <label class="block font-bold mb-1">Belanja Minimum Dapat 1 Poin (Rp)</label>
-            <input type="number" id="crm-cfg-earn-rate" value="${cfg.earnRateRp}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono font-bold" />
-          </div>
-          <div>
-            <label class="block font-bold mb-1">Nilai Diskon per 1 Poin (Rp)</label>
-            <input type="number" id="crm-cfg-point-value" value="${cfg.pointValueRp}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono font-bold" />
-          </div>
-          <button type="button" id="btn-save-crm-config" class="py-2.5 px-4 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold">
-            Simpan Aturan Poin
-          </button>
-        </div>
-
-        <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
-          <table class="w-full text-left border-collapse">
-            <thead>
-              <tr class="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-400 bg-slate-50 dark:bg-slate-800/50">
-                <th class="p-3.5">Nama Member</th>
-                <th class="p-3.5">No. WhatsApp</th>
-                <th class="p-3.5">Tier</th>
-                <th class="p-3.5 text-right">Total Belanja</th>
-                <th class="p-3.5 text-right">Saldo Poin</th>
-                <th class="p-3.5 text-right">Aksi</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-              ${
-                members.length === 0
-                  ? `<tr><td colspan="6" class="p-8 text-center text-slate-400">Belum ada member terdaftar.</td></tr>`
-                  : members
-                      .map(
-                        (m) => `
-                  <tr class="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                    <td class="p-3.5 font-extrabold">${escapeHtml(m.name)}</td>
-                    <td class="p-3.5 font-mono">${escapeHtml(m.phone)}</td>
-                    <td class="p-3.5">
-                      <span class="px-2.5 py-0.5 rounded-full text-[10px] font-black ${
-                        m.tier === "PLATINUM"
-                          ? "bg-purple-500/20 text-purple-500"
-                          : m.tier === "GOLD"
-                          ? "bg-amber-500/20 text-amber-500"
-                          : "bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300"
-                      }">${escapeHtml(m.tier || "SILVER")}</span>
-                    </td>
-                    <td class="p-3.5 text-right font-mono font-bold">${formatRp(m.totalSpent || 0)}</td>
-                    <td class="p-3.5 text-right font-mono font-black text-emerald-500">${Number(m.points || 0)} Pts</td>
-                    <td class="p-3.5 text-right space-x-2">
-                      <a href="https://wa.me/${normalizeWaPhone(m.phone)}" target="_blank" class="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-bold">Chat WA</a>
-                      <button type="button" onclick="window.deleteCrmMember('${m.id}')" class="text-rose-500 font-bold hover:underline">Hapus</button>
-                    </td>
-                  </tr>`
-                      )
-                      .join("")
-              }
-            </tbody>
-          </table>
-        </div>
-      </div>
-    `;
-
-    document.getElementById("btn-crm-new-member")?.addEventListener("click", () => {
-      openAddCrmMemberModal(() => renderCrmMembersView(container));
-    });
-
-    document.getElementById("btn-save-crm-config")?.addEventListener("click", () => {
-      const earnRateRp = Math.max(1000, Number(document.getElementById("crm-cfg-earn-rate")?.value || 10000));
-      const pointValueRp = Math.max(1, Number(document.getElementById("crm-cfg-point-value")?.value || 500));
-      st.loyaltyConfig = { earnRateRp, pointValueRp };
-      persistCoreStateToCloud();
-      if (typeof showToast === "function") showToast("Aturan poin loyalty berhasil disimpan!", "success");
-    });
-  }
-
-  function openAddCrmMemberModal(onSuccess) {
-    openModal(
-      `
-      <div class="p-6 space-y-4 text-xs">
-        <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
-          <h3 class="text-base font-extrabold">Registrasi Member Loyalty Baru</h3>
-          <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
-        </div>
-        <div class="space-y-3">
-          <div>
-            <label class="block font-bold mb-1">Nama Lengkap Pelanggan *</label>
-            <input type="text" id="new-mbr-name" placeholder="Contoh: Budi Santoso" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold" />
-          </div>
-          <div>
-            <label class="block font-bold mb-1">Nomor WhatsApp (ID Member) *</label>
-            <input type="tel" id="new-mbr-phone" placeholder="Contoh: 081234567890" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold" />
-          </div>
-          <div>
-            <label class="block font-bold mb-1">Bonus Poin Awal (Opsional)</label>
-            <input type="number" id="new-mbr-points" value="10" min="0" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold" />
-          </div>
-        </div>
-        <div class="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
-          <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 font-bold">Batal</button>
-          <button type="button" id="btn-submit-new-mbr" class="px-5 py-2 rounded-xl bg-emerald-600 text-white font-extrabold">Simpan Member</button>
-        </div>
-      </div>
-    `,
-      "max-w-md"
-    );
-
-    document.getElementById("btn-submit-new-mbr")?.addEventListener("click", () => {
-      const name = document.getElementById("new-mbr-name")?.value.trim();
-      const phone = document.getElementById("new-mbr-phone")?.value.trim();
-      const points = parseInt(document.getElementById("new-mbr-points")?.value || "0", 10);
-      if (!name || !phone) {
-        if (typeof showToast === "function") showToast("Nama dan Nomor WhatsApp wajib diisi!", "warning");
-        return;
-      }
-
-      const st = getCoreAppState();
-      if (!Array.isArray(st.members)) st.members = [];
-      const newMbr = {
-        id: "MBR-" + Date.now(),
-        name,
-        phone,
-        points: Math.max(0, points),
-        totalSpent: 0,
-        tier: "SILVER",
-        joinedAt: new Date().toISOString()
-      };
-      st.members.unshift(newMbr);
-      fnbState.selectedMemberId = newMbr.id;
-      persistCoreStateToCloud();
-      closeModal();
-      if (typeof showToast === "function") showToast(`Member "${name}" berhasil didaftarkan!`, "success");
-      if (typeof onSuccess === "function") onSuccess(newMbr);
-    });
-  }
-
-  window.deleteCrmMember = function (memberId) {
-    const st = getCoreAppState();
-    if (!st || !Array.isArray(st.members)) return;
-    st.members = st.members.filter((m) => m.id !== memberId);
-    persistCoreStateToCloud();
-    renderCrmMembersView();
-  };
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", initArturFnbModule);
+    document.addEventListener("DOMContentLoaded", () => setTimeout(initArturFnbModule, 250));
   } else {
-    initArturFnbModule();
+    setTimeout(initArturFnbModule, 250);
   }
 })();
