@@ -1,7 +1,7 @@
 /* ============================================================================
- * ARTUR POS — F&B, KDS, QR SELF-ORDER, CRM LOYALTY & HYBRID RETAIL+F&B ADD-ON
- * File: pos-fnb-addons.js (Lengkap Utuh — Tinggal Timpa / Replace)
- * ============================================================================ */
+- ARTUR POS — F&B, KDS, QR SELF-ORDER, CRM LOYALTY & HYBRID RETAIL+F&B ADD-ON
+- File: pos-fnb-addons.js (Lengkap Utuh — Tinggal Timpa / Replace)
+- ============================================================================ */
 
 (function () {
   "use strict";
@@ -30,7 +30,8 @@
     audioUnlocked: false,
     alertedCallTableIds: new Set(),
     alertedQrOrderIds: new Set(),
-    activeBannerAlert: null
+    activeBannerAlert: null,
+    verifiedLicenseMeta: null
   };
 
   // ==========================================================================
@@ -69,6 +70,16 @@
     const st = getCoreAppState();
     const rawCode = st?.license?.code || "DEFAULT_TENANT";
     return String(rawCode).trim().toUpperCase().replace(/^TENANT_/, "");
+  }
+
+  function getCurrentDeviceId() {
+    const st = getCoreAppState();
+    return (
+      st?.deviceId ||
+      st?.config?.deviceId ||
+      localStorage.getItem("artur_device_id") ||
+      "POS-WEB-CLIENT"
+    );
   }
 
   function escapeHtml(str) {
@@ -178,6 +189,7 @@
     fnbState.activeBillIdForPos = null;
     fnbState.splitPartialContext = null;
     fnbState.selectedTableId = null;
+    fnbState.verifiedLicenseMeta = null;
     fnbState.alertedCallTableIds.clear();
     fnbState.alertedQrOrderIds.clear();
 
@@ -194,6 +206,7 @@
     ensureFnbAccountingCoa();
     ensureCrmLoyaltyStore();
     syncHybridModeWithLicense();
+    verifyPosAccessFromCloud(newTenant);
     setupFnbSupabaseRealtime();
 
     pullFnbFromCloud(newTenant).then(() => {
@@ -222,20 +235,77 @@
   };
 
   // ==========================================================================
-  // 2A. KONTROL LISENSI HYBRID (ARTUR-HYB-...) & DETEKSI DIVISI ITEM
+  // 2A. KONTROL LISENSI HYBRID (RPC verify_pos_access) & DETEKSI DIVISI ITEM
   // ==========================================================================
+  async function verifyPosAccessFromCloud(explicitCode) {
+    const sb = getSupaClient();
+    const st = getCoreAppState();
+    const code = String(explicitCode || st?.license?.code || "").trim().toUpperCase();
+    if (!sb || !code || code === "DEFAULT_TENANT") return null;
+
+    try {
+      const { data, error } = await sb.rpc("verify_pos_access", {
+        p_license_key: code,
+        p_device_id: getCurrentDeviceId()
+      });
+
+      if (!error && data && typeof data === "object") {
+        fnbState.verifiedLicenseMeta = data;
+        if (st && st.license && data.valid) {
+          st.license.moduleTier = data.module_tier || st.license.moduleTier;
+          st.license.planType = data.plan_type || st.license.planType;
+          st.license.allowHybrid = Boolean(data.allow_hybrid);
+          if (data.expires_at) st.license.expiresAt = data.expires_at;
+        }
+        syncHybridModeWithLicense();
+        return data;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  window.verifyArturHybridLicenseNow = async function () {
+    const res = await verifyPosAccessFromCloud();
+    if (typeof showToast === "function") {
+      if (res && res.valid) {
+        const tierLabel = res.module_tier || (res.allow_hybrid ? "HYBRID" : "STANDARD");
+        showToast(`Lisensi tersinkron: Paket ${tierLabel} (${res.status || "ACTIVE"})`, "success");
+      } else {
+        showToast(res?.message || "Gagal memverifikasi lisensi ke server.", "warning");
+      }
+    }
+    rerenderPosScreen();
+    return res;
+  };
+
   function isHybridLicenseEligible() {
     const st = getCoreAppState();
     const code = String(st?.license?.code || "").trim().toUpperCase();
-    const plan = String(st?.license?.planType || st?.license?.plan || "").trim().toUpperCase();
-    if (!code) return false;
+    if (!code || code === "DEFAULT_TENANT") return false;
+
+    // Prioritaskan hasil validasi server RPC verify_pos_access jika sudah tersedia
+    if (fnbState.verifiedLicenseMeta && String(fnbState.verifiedLicenseMeta.license_code || "").toUpperCase() === code) {
+      if (fnbState.verifiedLicenseMeta.valid === false) return false;
+      if (typeof fnbState.verifiedLicenseMeta.allow_hybrid === "boolean") {
+        return fnbState.verifiedLicenseMeta.allow_hybrid;
+      }
+    }
+
+    if (typeof st?.license?.allowHybrid === "boolean") {
+      return st.license.allowHybrid;
+    }
+
+    const tier = String(st?.license?.moduleTier || st?.license?.planType || st?.license?.plan || "")
+      .trim()
+      .toUpperCase();
     return (
       code.startsWith("ARTUR-HYB") ||
       code.startsWith("HYB-") ||
       code.startsWith("ARTUR-TRIAL") ||
       code.includes("TRIAL") ||
-      plan === "HYBRID" ||
-      plan === "ENTERPRISE"
+      tier === "HYBRID" ||
+      tier === "TRIAL" ||
+      tier === "ENTERPRISE"
     );
   }
 
@@ -253,11 +323,15 @@
     if (!st) return;
     if (!st.config) st.config = {};
     const code = String(st?.license?.code || "").trim().toUpperCase();
-    if (code.startsWith("ARTUR-HYB") || code.startsWith("HYB-")) {
-      st.config.businessMode = "HYBRID";
-      st.businessMode = "HYBRID";
-      persistCoreStateToCloud();
-    } else if (st.config.businessMode === "HYBRID" && !isHybridLicenseEligible()) {
+    const eligible = isHybridLicenseEligible();
+
+    if ((code.startsWith("ARTUR-HYB") || code.startsWith("HYB-") || st?.license?.moduleTier === "HYBRID") && eligible) {
+      if (st.config.businessMode !== "HYBRID") {
+        st.config.businessMode = "HYBRID";
+        st.businessMode = "HYBRID";
+        persistCoreStateToCloud();
+      }
+    } else if (st.config.businessMode === "HYBRID" && !eligible) {
       st.config.businessMode = "RETAIL";
       st.businessMode = "RETAIL";
       persistCoreStateToCloud();
@@ -307,8 +381,10 @@
               <p>Lisensi Anda saat ini (<b class="font-mono">${escapeHtml(st?.license?.code || "-")}</b>) terdaftar pada <b>Paket Standard</b>.</p>
               <p>Mode <b>Hybrid (Ritel + F&amp;B Corner)</b> menggabungkan kasir ritel &amp; olahan kopi/makanan dalam <b>1 struk</b>, memisahkan tiket KDS otomatis hanya untuk menu olahan, serta memisahkan Jurnal Pendapatan &amp; HPP divisi Ritel vs F&amp;B.</p>
             </div>
-            <div class="flex justify-end gap-2 pt-2">
-              <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold">Mengerti</button>
+            <div class="flex flex-wrap justify-end gap-2 pt-2">
+              <button type="button" onclick="window.verifyArturHybridLicenseNow().then(() => closeModal())" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-extrabold cursor-pointer">🔄 Sinkronkan Ulang</button>
+              <a href="https://arturposslagshipstore.netlify.app" target="_blank" rel="noopener" class="px-4 py-2 rounded-xl bg-amber-500 text-navy-950 font-extrabold">Upgrade ke Hybrid</a>
+              <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">Tutup</button>
             </div>
           </div>
         `,
@@ -660,7 +736,6 @@
                 String(cloudTbl.table_number || "").trim().toUpperCase()
           );
 
-          // Deteksi panggilan pelayan / minta bill baru dari meja
           if (
             normalizedTbl.status === "MENUNGGU_BILL" &&
             (!localMatch || localMatch.status !== "MENUNGGU_BILL") &&
@@ -688,7 +763,6 @@
           const normalizedBill = { ...cloudBill, tenant_id: rawTenant };
           cloudOpenMap.set(normalizedBill.id, normalizedBill);
 
-          // Deteksi pesanan Self-Order QR baru masuk
           if (
             normalizedBill.has_unread_qr_order &&
             !fnbState.alertedQrOrderIds.has(normalizedBill.id + "_" + normalizedBill.updated_at)
@@ -1823,7 +1897,6 @@
       });
       kdsTickets.forEach((tkt) => fnbState.kdsOrders.unshift(tkt));
 
-      // Kosongkan keranjang kasir setelah masuk Open Bill meja
       if (typeof cart !== "undefined") cart.length = 0;
       if (Array.isArray(window.cart)) window.cart.length = 0;
       fnbState.activeBillIdForPos = null;
@@ -2247,6 +2320,7 @@
     ensureFnbAccountingCoa();
     ensureCrmLoyaltyStore();
     syncHybridModeWithLicense();
+    verifyPosAccessFromCloud(fnbState.activeTenantId);
     setupAudioAutoUnlock();
     injectSidebarNavigation();
     injectHybridModeHeaderControl();
