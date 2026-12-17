@@ -2225,7 +2225,6 @@
       };
       window.switchModule._fnbTabSyncHooked = true;
     }
-  function hookCorePosFunctions() {
     if (typeof window.completeCheckout === "function" && !window.completeCheckout._fnbHooked) {
       const origCheckout = window.completeCheckout;
       window.completeCheckout = function () {
