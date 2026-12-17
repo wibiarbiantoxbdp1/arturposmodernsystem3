@@ -2204,9 +2204,27 @@
     }
   };
 
-  // ==========================================================================
+   // ==========================================================================
   // 13. HOOK CHECKOUT KASIR & DOM WATCHER + BOOTSTRAP
   // ==========================================================================
+  function hookCorePosFunctions() {
+    // ✅ TAMBAHKAN BLOK INI DI SINI (tepat di atas completeCheckout)
+    if (typeof window.switchModule === "function" && !window.switchModule._fnbTabSyncHooked) {
+      const origSwitchModule = window.switchModule;
+      window.switchModule = function (moduleName) {
+        if (moduleName && moduleName !== "fnb_tables" && moduleName !== "fnb_kds" && moduleName !== "crm_members") {
+          window.currentTab = moduleName;
+          try {
+            if (typeof currentTab !== "undefined") currentTab = moduleName;
+          } catch (e) {}
+          document.querySelectorAll("#nav-btn-fnb_tables, #nav-btn-fnb_kds, #nav-btn-crm_members").forEach((b) => {
+            b.classList.remove("bg-cyanbrand-500", "text-navy-950", "font-black");
+          });
+        }
+        return origSwitchModule.apply(this, arguments);
+      };
+      window.switchModule._fnbTabSyncHooked = true;
+    }
   function hookCorePosFunctions() {
     if (typeof window.completeCheckout === "function" && !window.completeCheckout._fnbHooked) {
       const origCheckout = window.completeCheckout;
