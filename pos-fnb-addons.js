@@ -14,6 +14,7 @@
   const fnbState = {
     initialized: false,
     activeTenantId: null,
+    isAddonViewActive: false,
     tables: [],
     openBills: [],
     kdsOrders: [],
@@ -124,6 +125,12 @@
 
   function rerenderPosScreen() {
     try {
+      if (!fnbState.isAddonViewActive) {
+        if (typeof renderCurrentModule === "function") {
+          renderCurrentModule();
+        }
+        return;
+      }
       const tab = getActiveTabName();
       if (tab === "fnb_tables") {
         renderFnbTablesView();
@@ -283,7 +290,6 @@
     const code = String(st?.license?.code || "").trim().toUpperCase();
     if (!code || code === "DEFAULT_TENANT") return false;
 
-    // Prioritaskan hasil validasi server RPC verify_pos_access jika sudah tersedia
     if (fnbState.verifiedLicenseMeta && String(fnbState.verifiedLicenseMeta.license_code || "").toUpperCase() === code) {
       if (fnbState.verifiedLicenseMeta.valid === false) return false;
       if (typeof fnbState.verifiedLicenseMeta.allow_hybrid === "boolean") {
@@ -827,7 +833,7 @@
       saveFnbLocalCache();
       updateSidebarBadges();
       const tab = getActiveTabName();
-      if (tab === "fnb_tables" || tab === "fnb_kds") {
+      if (fnbState.isAddonViewActive && (tab === "fnb_tables" || tab === "fnb_kds")) {
         rerenderPosScreen();
       }
     } catch (e) {}
@@ -1070,6 +1076,7 @@
   }
 
   function switchToCustomFnbTab(tabId) {
+    fnbState.isAddonViewActive = true;
     try {
       window.currentTab = tabId;
       if (typeof currentTab !== "undefined") currentTab = tabId;
@@ -1395,7 +1402,7 @@
   function startKdsLiveTimer() {
     if (fnbState.kdsTimerInterval) clearInterval(fnbState.kdsTimerInterval);
     fnbState.kdsTimerInterval = setInterval(() => {
-      if (getActiveTabName() === "fnb_kds") {
+      if (fnbState.isAddonViewActive && getActiveTabName() === "fnb_kds") {
         renderFnbKdsView();
       }
     }, 15000);
@@ -1804,6 +1811,7 @@
 
       fnbState.openBills.push(newBill);
       fnbState.activeBillIdForPos = billId;
+      fnbState.isAddonViewActive = false;
       saveFnbLocalCache();
       syncFnbToCloud(newBill, null);
       updateSidebarBadges();
@@ -1931,6 +1939,7 @@
       }
 
       fnbState.activeBillIdForPos = bill.id;
+      fnbState.isAddonViewActive = false;
       if (typeof switchModule === "function") {
         switchModule("pos");
       }
@@ -2204,15 +2213,42 @@
     }
   };
 
-   // ==========================================================================
+  // ==========================================================================
   // 13. HOOK CHECKOUT KASIR & DOM WATCHER + BOOTSTRAP
   // ==========================================================================
   function hookCorePosFunctions() {
-    // ✅ TAMBAHKAN BLOK INI DI SINI (tepat di atas completeCheckout)
+    // 1. Global listener di sidebar: begitu user klik menu bawaan POS mana pun,
+    //    langsung matikan flag isAddonViewActive agar KDS / Meja tidak pernah balik lagi.
+    if (!document._fnbSidebarGuardAttached) {
+      document.addEventListener("click", (ev) => {
+        const navBtn = ev.target.closest("#sidebar-nav button, #sidebar-nav a");
+        if (!navBtn) return;
+        const btnId = navBtn.id || "";
+        const isCustomAddonBtn =
+          btnId === "nav-btn-fnb_tables" ||
+          btnId === "nav-btn-fnb_kds" ||
+          btnId === "nav-btn-crm_members";
+
+        if (!isCustomAddonBtn) {
+          fnbState.isAddonViewActive = false;
+          window.currentTab = "pos";
+          try {
+            if (typeof currentTab !== "undefined") currentTab = "pos";
+          } catch (e) {}
+          document.querySelectorAll("#nav-btn-fnb_tables, #nav-btn-fnb_kds, #nav-btn-crm_members").forEach((b) => {
+            b.classList.remove("bg-cyanbrand-500", "text-navy-950", "font-black");
+          });
+        }
+      }, true);
+      document._fnbSidebarGuardAttached = true;
+    }
+
+    // 2. Hook switchModule jika tersedia di window
     if (typeof window.switchModule === "function" && !window.switchModule._fnbTabSyncHooked) {
       const origSwitchModule = window.switchModule;
       window.switchModule = function (moduleName) {
         if (moduleName && moduleName !== "fnb_tables" && moduleName !== "fnb_kds" && moduleName !== "crm_members") {
+          fnbState.isAddonViewActive = false;
           window.currentTab = moduleName;
           try {
             if (typeof currentTab !== "undefined") currentTab = moduleName;
@@ -2225,6 +2261,8 @@
       };
       window.switchModule._fnbTabSyncHooked = true;
     }
+
+    // 3. Hook completeCheckout
     if (typeof window.completeCheckout === "function" && !window.completeCheckout._fnbHooked) {
       const origCheckout = window.completeCheckout;
       window.completeCheckout = function () {
