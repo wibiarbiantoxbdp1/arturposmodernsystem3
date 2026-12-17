@@ -269,9 +269,9 @@
   <!-- ===================================================================== -->
   <!-- APPLICATION JAVASCRIPT -->
   <!-- ===================================================================== -->
-  <script>
-    const DEFAULT_SUPABASE_URL = "https://ygsdvtllgxcikvqkfqts.supabase.co";
-    const DEFAULT_SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inlnc2R2dGxsZ3hjaWt2cWtmcXRzIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYyNzg0NjMsImV4cCI6MjExMTg1NDQ2M30.nKO4Z-nBZNdH3IxYFAn4y-H-7T_mNecPwgjChzKMp0U";
+   <script>
+    const DEFAULT_SUPABASE_URL = "https://hzhvldpfzivjkkffzayl.supabase.co";
+    const DEFAULT_SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imh6aHZsZHBmeml2amtrZmZ6YXlsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzYzNzM0ODIsImV4cCI6MjA5MTk0OTQ4Mn0.3R0s6s91X7V-9k-3N7lW0p_f2j5k_p9q3m6z8x2w4v0";
     const STORAGE_KEY = "ARTUR_POS_ERP_STATE_V7";
     const SYSTEM_DEFAULT_ROLES = ["Owner", "Manager", "Supervisor", "Cashier"];
 
@@ -1331,7 +1331,7 @@
       return new Date(lic.expiresAt).getTime() < Date.now();
     }
 
-    async function verifyAndBuildLicenseFromServer(code) {
+   async function verifyAndBuildLicenseFromServer(code) {
       const cleanCode = String(code || "").trim().toUpperCase();
       if (!cleanCode || !cleanCode.startsWith("ARTUR-") || cleanCode === "ARTUR-TRIAL-DEMO") {
         return {
@@ -1340,11 +1340,12 @@
           title: "Kode Lisensi Tidak Valid",
           rule: "SOP-LIC-01: Format Kode Lisensi Resmi",
           wrong: `Kode "${cleanCode || 'KOSONG'}" tidak valid atau merupakan kode demo kadaluarsa.`,
-          correct: "Masukkan kode lisensi resmi berawalan ARTUR-TRIAL-..., ARTUR-PRO-... atau ARTUR-LIFE-... yang diperoleh dari halaman pendaftaran."
+          correct: "Masukkan kode lisensi resmi berawalan ARTUR-TRIAL-..., ARTUR-PRO-..., ARTUR-HYB-..., atau ARTUR-LIFE-... yang diperoleh dari halaman pendaftaran."
         };
       }
 
-      const isPaidPrefix = cleanCode.startsWith("ARTUR-PRO-") || cleanCode.startsWith("ARTUR-LIFE-");
+      const isHybridPrefix = cleanCode.startsWith("ARTUR-HYB-") || cleanCode.startsWith("HYB-");
+      const isPaidPrefix = cleanCode.startsWith("ARTUR-PRO-") || cleanCode.startsWith("ARTUR-LIFE-") || isHybridPrefix;
       const isTrialPrefix = cleanCode.startsWith("ARTUR-TRIAL-");
 
       let dbRecord = null;
@@ -1428,40 +1429,19 @@
         }
 
         const isTrial = dbPlan === "TRIAL_14_DAYS" || dbPlan === "TRIAL" || isTrialPrefix;
-        const isMonthly = dbPlan === "PRO_MONTHLY" || cleanCode.startsWith("ARTUR-PRO-M-");
+        const isHybrid = isHybridPrefix || dbPlan.includes("HYBRID") || Boolean(dbRecord.allow_hybrid);
+        const isMonthly = dbPlan === "PRO_MONTHLY" || dbPlan === "HYBRID_MONTHLY" || cleanCode.startsWith("ARTUR-PRO-M-") || cleanCode.startsWith("ARTUR-HYB-M-");
 
         return {
           ok: true,
           license: {
             code: cleanCode,
-            plan: isLifetime ? "LIFETIME" : isTrial ? "TRIAL_14_DAYS" : isMonthly ? "PRO_MONTHLY" : "PRO_ANNUAL",
+            plan: isLifetime ? "LIFETIME" : isTrial ? "TRIAL_14_DAYS" : isHybrid ? (isMonthly ? "HYBRID_MONTHLY" : "HYBRID_ANNUAL") : (isMonthly ? "PRO_MONTHLY" : "PRO_ANNUAL"),
+            moduleTier: isLifetime ? "ENTERPRISE" : isTrial ? "TRIAL" : isHybrid ? "HYBRID" : "STANDARD",
+            allowHybrid: isLifetime || isTrial || isHybrid,
             status: isLifetime ? "LIFETIME" : isTrial ? "TRIAL" : "ACTIVE",
             expiresAt: dbRecord.expires_at,
             outletOwner: dbRecord.outlet_name || appState.config.storeName
-          }
-        };
-      }
-
-      if (isPaidPrefix && serverQueried && !dbRecord) {
-        return {
-          ok: false,
-          reason: "NOT_FOUND",
-          title: "Kode Lisensi Berbayar Tidak Terdaftar",
-          rule: "SOP-LIC-03: Verifikasi Server Lisensi Berbayar",
-          wrong: `Kode "${cleanCode}" tidak ditemukan di database lisensi atau belum terdaftar melalui halaman pendaftaran resmi.`,
-          correct: "Buat kode lisensi terlebih dahulu di website pendaftaran ARTUR POS, selesaikan pembayaran hingga status menjadi ACTIVE, lalu masukkan kembali kodenya."
-        };
-      }
-
-      if (isTrialPrefix) {
-        return {
-          ok: true,
-          license: {
-            code: cleanCode,
-            plan: "TRIAL_14_DAYS",
-            status: "TRIAL",
-            expiresAt: new Date(Date.now() + 14 * 86400000).toISOString(),
-            outletOwner: appState.config.storeName
           }
         };
       }
@@ -7523,6 +7503,7 @@ let lastSent = "";
         }
       };
 
+     <!-- ... existing code ... -->
       // 4. Perpindahan lisensi aman (isolasi data + langsung sinkron dengan perangkat lain)
       window.switchAndSyncLicenseTenant = async function (newLicenseObj) {
         const prevCode = String(appState?.license?.code || "").trim().toUpperCase();
@@ -7544,8 +7525,10 @@ let lastSent = "";
 
         await window.pullFromCloud(true, true);
         setupSupabaseRealtimeSubscription();
+        if (typeof window.onArturLicenseChanged === "function") {
+          window.onArturLicenseChanged(nextCode);
+        }
       };
-
       // 5. Override tombol aktivasi dari layar kunci & menu pengaturan
       window.unlockWithNewLicense = async function () {
         const code = document.getElementById("lock-license-input")?.value.trim().toUpperCase();
