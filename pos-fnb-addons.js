@@ -1,6 +1,14 @@
 /* ============================================================================
 - ARTUR POS — F&B, KDS, QR SELF-ORDER, CRM LOYALTY, VOUCHER, OPNAME, ABSENSI
 - File: pos-fnb-addons.js (Lengkap Utuh — Tinggal Timpa / Replace)
+- Termasuk:
+  1. Fix Race Condition Status Denah Meja (KOSONG <-> TERISI <-> MENUNGGU_BILL)
+  2. Split Bill (Bayar sebagian item & qty di Kasir)
+  3. Move Table (Pindah meja + update Open Bill & KDS)
+  4. Join Table (Gabung 2 meja / open bill menjadi 1 bill)
+  5. Editor Modifier Menu (Topping / Level / Extra +harga)
+  6. Kelola / Void Item Open Bill (Opsi batal vs sudah dimasak -> Jurnal Waste)
+  7. Jurnal Akuntansi Hybrid (Ritel vs F&B, Stock Opname, Void/Waste)
 - ============================================================================ */
 
 (function () {
@@ -22,6 +30,7 @@
     kdsOrders: [],
     activeBillIdForPos: null,
     splitPartialContext: null,
+    recentlyPaidBillIds: new Map(), // billId -> timestamp (anti race-condition polling)
     selectedTableId: null,
     selectedMemberId: null,
     redeemPointsUsed: 0,
@@ -209,6 +218,7 @@
     fnbState.kdsOrders = [];
     fnbState.activeBillIdForPos = null;
     fnbState.splitPartialContext = null;
+    fnbState.recentlyPaidBillIds.clear();
     fnbState.selectedTableId = null;
     fnbState.verifiedLicenseMeta = null;
     fnbState.alertedCallTableIds.clear();
@@ -543,7 +553,7 @@
   }
 
   // ==========================================================================
-  // 2B. ENGINE JURNAL AKUNTANSI STANDAR HYBRID (RITEL & F&B TERPISAH)
+  // 2B. ENGINE JURNAL AKUNTANSI STANDAR HYBRID (RITEL, F&B, OPNAME & VOID/WASTE)
   // ==========================================================================
   function ensureFnbAccountingCoa() {
     const st = getCoreAppState();
@@ -608,6 +618,8 @@
     let fnbCogs = 0;
 
     (tx.items || []).forEach((it) => {
+      // Abaikan baris potongan poin/voucher (harga negatif) dalam proporsi gross item
+      if (Number(it.price || 0) < 0) return;
       const div = resolveProductDivision(it);
       const lineGross = Number(it.price || 0) * Number(it.qty || 1);
       const lineCost = Number(it.cost || 0) * Number(it.qty || 1);
@@ -680,6 +692,69 @@
       });
       persistCoreStateToCloud();
     }
+  }
+
+  function postStockOpnameAdjustmentJournal({ product, diffQty, division }) {
+    const st = getCoreAppState();
+    if (!st || !Array.isArray(st.journals) || !diffQty || diffQty === 0) return;
+
+    const unitCost = Number(product.cost || 0);
+    const amount = Math.abs(diffQty) * unitCost;
+    if (amount <= 0) return;
+
+    const isFnb = String(division || resolveProductDivision(product)).toUpperCase() === "FNB";
+    const invCode = isFnb ? "1302" : "1301";
+    const invName = isFnb ? "Persediaan Bahan Baku & Kemasan (F&B)" : "Persediaan Barang Dagang (Ritel)";
+    const expCode = isFnb ? "5205" : "5101";
+    const expName = isFnb ? "Beban Food Waste, Spoilage & Void Dapur" : "Harga Pokok Penjualan (HPP) - Ritel";
+
+    const entries =
+      diffQty < 0
+        ? [
+            { accountCode: expCode, accountName: expName, debit: amount, credit: 0 },
+            { accountCode: invCode, accountName: invName, debit: 0, credit: amount }
+          ]
+        : [
+            { accountCode: invCode, accountName: invName, debit: amount, credit: 0 },
+            { accountCode: expCode, accountName: expName, debit: 0, credit: amount }
+          ];
+
+    const refId = `JRN-OPN-${Date.now()}`;
+    st.journals.unshift({
+      id: refId,
+      ref: refId,
+      date: new Date().toISOString(),
+      description: `Penyesuaian Stock Opname: ${product.name} (${diffQty > 0 ? "+" : ""}${diffQty})`,
+      entries
+    });
+    persistCoreStateToCloud();
+  }
+
+  function postVoidWasteJournal({ item, tableNumber }) {
+    const st = getCoreAppState();
+    if (!st || !Array.isArray(st.journals) || !item) return;
+    const prod = (st.products || []).find((p) => String(p.id) === String(item.productId || item.id));
+    const unitCost = Number(item.cost || prod?.cost || 0);
+    const qty = Math.max(1, Number(item.qty || 1));
+    const amount = unitCost * qty;
+    if (amount <= 0) return;
+
+    const isFnb = resolveProductDivision(item) === "FNB";
+    const invCode = isFnb ? "1302" : "1301";
+    const invName = isFnb ? "Persediaan Bahan Baku & Kemasan (F&B)" : "Persediaan Barang Dagang (Ritel)";
+    const refId = `JRN-WST-${Date.now()}`;
+
+    st.journals.unshift({
+      id: refId,
+      ref: refId,
+      date: new Date().toISOString(),
+      description: `Void / Food Waste Dapur: ${item.name} x${qty} (Meja ${tableNumber || "-"})`,
+      entries: [
+        { accountCode: "5205", accountName: "Beban Food Waste, Spoilage & Void Dapur", debit: amount, credit: 0 },
+        { accountCode: invCode, accountName: invName, debit: 0, credit: amount }
+      ]
+    });
+    persistCoreStateToCloud();
   }
 
   // ==========================================================================
@@ -847,7 +922,13 @@
 
       if (Array.isArray(billRes.data)) {
         const cloudOpenMap = new Map();
+        const nowMs = Date.now();
+
         billRes.data.forEach((cloudBill) => {
+          // Anti race-condition: abaikan bill yang baru saja dibayar / di-merge dalam 15 detik terakhir
+          const paidAt = fnbState.recentlyPaidBillIds.get(cloudBill.id);
+          if (paidAt && nowMs - paidAt < 15000) return;
+
           const normalizedBill = { ...cloudBill, tenant_id: rawTenant };
           cloudOpenMap.set(normalizedBill.id, normalizedBill);
 
@@ -879,7 +960,6 @@
           }
         });
 
-        const nowMs = Date.now();
         const recentLocalOnly = fnbState.openBills.filter((b) => {
           if (b.status !== "OPEN" || cloudOpenMap.has(b.id)) return false;
           const ageMs = nowMs - new Date(b.updated_at || b.opened_at || 0).getTime();
@@ -1073,11 +1153,12 @@
     }));
   }
 
-  function finalizePaidOpenBill(billId) {
+  async function finalizePaidOpenBill(billId) {
     const bill = fnbState.openBills.find((b) => b.id === billId);
     const targetTableNum = bill ? String(bill.table_number || "").trim().toUpperCase() : "";
     const now = new Date().toISOString();
 
+    fnbState.recentlyPaidBillIds.set(billId, Date.now());
     if (bill) {
       bill.status = "PAID";
       bill.has_unread_qr_order = false;
@@ -1103,32 +1184,45 @@
           b.status = "PAID";
           b.has_unread_qr_order = false;
           b.updated_at = now;
+          fnbState.recentlyPaidBillIds.set(b.id, Date.now());
         }
       });
     }
 
     fnbState.activeBillIdForPos = null;
     saveFnbLocalCache();
-    syncFnbToCloud(bill, null);
-    if (targetTableNum) {
-      const sb = getSupaClient();
-      if (sb) {
-        sb.from("artur_open_bills")
-          .update({ status: "PAID", has_unread_qr_order: false, updated_at: now })
-          .eq("tenant_id", getFnbTenantId())
-          .eq("table_number", bill.table_number)
-          .eq("status", "OPEN")
-          .then(() => {})
-          .catch(() => {});
-      }
-    }
     updateSidebarBadges();
+
+    const sb = getSupaClient();
+    const cleanTenant = getFnbTenantId();
+    try {
+      if (sb) {
+        if (targetTableNum) {
+          await sb
+            .from("artur_open_bills")
+            .update({ status: "PAID", has_unread_qr_order: false, updated_at: now })
+            .eq("tenant_id", cleanTenant)
+            .eq("table_number", bill.table_number)
+            .eq("status", "OPEN");
+        } else if (bill) {
+          await sb.from("artur_open_bills").upsert({ ...bill, tenant_id: cleanTenant }, { onConflict: "id" });
+        }
+        if (fnbState.tables.length > 0) {
+          const tablesPayload = fnbState.tables.map((t) => ({ ...t, tenant_id: cleanTenant }));
+          await sb.from("artur_tables").upsert(tablesPayload, { onConflict: "id" });
+        }
+      }
+    } catch (e) {}
+
+    rerenderPosScreen();
   }
 
-  function finalizePartialSplitBillPayment() {
+  async function finalizePartialSplitBillPayment() {
     const ctx = fnbState.splitPartialContext;
     if (!ctx) return;
     const bill = fnbState.openBills.find((b) => b.id === ctx.billId);
+    fnbState.splitPartialContext = null;
+
     if (bill) {
       const remaining = [];
       (bill.items_json || []).forEach((it, idx) => {
@@ -1139,17 +1233,19 @@
         }
       });
       if (remaining.length === 0) {
-        finalizePaidOpenBill(bill.id);
+        await finalizePaidOpenBill(bill.id);
       } else {
         bill.items_json = remaining;
         bill.subtotal = remaining.reduce((s, x) => s + Number(x.price || 0) * Number(x.qty || 1), 0);
         bill.grand_total = bill.subtotal;
         bill.updated_at = new Date().toISOString();
+        fnbState.activeBillIdForPos = null;
         saveFnbLocalCache();
-        syncFnbToCloud(bill, null);
+        await syncFnbToCloud(bill, null);
+        updateSidebarBadges();
+        rerenderPosScreen();
       }
     }
-    fnbState.splitPartialContext = null;
   }
 
   // ==========================================================================
@@ -1290,7 +1386,7 @@
       btn.type = "button";
       btn.className =
         "btn-fnb-menu-media ml-1.5 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-600 dark:text-amber-300 text-[11px] font-extrabold cursor-pointer";
-      btn.textContent = "⚙️ Foto, Grosir & UoM";
+      btn.textContent = "⚙️ Foto, Modifier & UoM";
       btn.onclick = () => window.fnbActions.openMenuMediaAndDivisionModal(prod.id);
       actionCell.appendChild(btn);
 
@@ -1352,7 +1448,7 @@
   }
 
   // ==========================================================================
-  // 8. HALAMAN DENAH MEJA & OPEN BILL (DENGAN FILTER AREA)
+  // 8. HALAMAN DENAH MEJA & OPEN BILL (SPLIT, MOVE, JOIN, VOID)
   // ==========================================================================
   function renderFnbTablesView() {
     const container = document.getElementById("module-container");
@@ -1373,7 +1469,7 @@
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="text-xl font-black tracking-tight">🪑 Denah Meja, Open Bill &amp; QR Self-Order</h2>
-            <p class="text-xs text-slate-400">Kelola meja dine-in, filter area (Indoor, Outdoor, VIP), cetak QR menu meja, atau split bill.</p>
+            <p class="text-xs text-slate-400">Kelola meja dine-in, Split Bill, Pindah Meja, Gabung Meja, Void/Waste, atau cetak QR menu meja.</p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <button type="button" onclick="window.fnbActions.openAddTableModal()" class="px-3.5 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 text-xs font-extrabold shadow cursor-pointer">
@@ -1447,7 +1543,11 @@
                   <div class="grid grid-cols-2 gap-1.5 pt-1 text-[11px] font-extrabold">
                     ${
                       bill
-                        ? `<button type="button" onclick="window.fnbActions.loadBillToPosCheckout('${bill.id}')" class="col-span-2 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer">💳 Bayar / Tambah Order</button>`
+                        ? `<button type="button" onclick="window.fnbActions.loadBillToPosCheckout('${bill.id}')" class="col-span-2 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer">💳 Bayar / Tambah Order</button>
+                           <button type="button" onclick="window.fnbActions.openSplitBillModal('${bill.id}')" class="py-1.5 rounded-xl bg-purple-500/20 text-purple-600 dark:text-purple-300 hover:bg-purple-500/30 cursor-pointer">✂️ Split</button>
+                           <button type="button" onclick="window.fnbActions.openMoveTableModal('${tbl.id}')" class="py-1.5 rounded-xl bg-sky-500/20 text-sky-600 dark:text-sky-300 hover:bg-sky-500/30 cursor-pointer">⇄ Pindah</button>
+                           <button type="button" onclick="window.fnbActions.openJoinTableModal('${tbl.id}')" class="py-1.5 rounded-xl bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/30 cursor-pointer">🔗 Gabung</button>
+                           <button type="button" onclick="window.fnbActions.openManageBillItemsModal('${bill.id}')" class="py-1.5 rounded-xl bg-amber-500/20 text-amber-600 dark:text-amber-300 hover:bg-amber-500/30 cursor-pointer">🗑️ Void Item</button>`
                         : `<button type="button" onclick="window.fnbActions.openNewBillForTable('${tbl.id}')" class="col-span-2 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 cursor-pointer">+ Buka Bill Meja</button>`
                     }
                     <button type="button" onclick="window.fnbActions.openTableQrModal('${tbl.table_number}')" class="py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 cursor-pointer">
@@ -1456,6 +1556,8 @@
                     ${
                       isCalling
                         ? `<button type="button" onclick="window.fnbActions.clearTableCallStatus('${tbl.id}')" class="py-1.5 rounded-xl bg-rose-500 text-white cursor-pointer">✓ Selesai Panggil</button>`
+                        : isOccupied
+                        ? `<button type="button" onclick="window.fnbActions.forceClearTable('${tbl.id}')" class="py-1.5 rounded-xl bg-rose-500/15 text-rose-500 hover:bg-rose-500/25 cursor-pointer">Kosongkan</button>`
                         : `<button type="button" onclick="window.fnbActions.deleteTable('${tbl.id}')" class="py-1.5 rounded-xl bg-rose-500/10 text-rose-500 hover:bg-rose-500/20 cursor-pointer">Hapus</button>`
                     }
                   </div>
@@ -1756,7 +1858,7 @@
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="text-xl font-black tracking-tight">📦 Stock Opname Cepat via HP / Scanner</h2>
-            <p class="text-xs text-slate-400">Sesuaikan stok fisik secara cepat dengan laporan selisih sebelum diposting ke jurnal.</p>
+            <p class="text-xs text-slate-400">Sesuaikan stok fisik secara cepat. Selisih otomatis memposting jurnal penyesuaian persediaan.</p>
           </div>
         </div>
 
@@ -2188,6 +2290,28 @@
       renderFnbTablesView();
     },
 
+    forceClearTable(tableId) {
+      const tbl = fnbState.tables.find((t) => t.id === tableId);
+      if (!tbl) return;
+      const bill = fnbState.openBills.find(
+        (b) => b.status === "OPEN" && (b.id === tbl.active_bill_id || b.table_number === tbl.table_number)
+      );
+      if (bill) {
+        finalizePaidOpenBill(bill.id);
+      } else {
+        tbl.status = "KOSONG";
+        tbl.active_bill_id = null;
+        tbl.updated_at = new Date().toISOString();
+        saveFnbLocalCache();
+        syncTablesToCloud([tbl]);
+        updateSidebarBadges();
+        renderFnbTablesView();
+      }
+      if (typeof showToast === "function") {
+        showToast(`Meja ${tbl.table_number} berhasil dikosongkan.`, "success");
+      }
+    },
+
     clearTableCallStatus(tableId) {
       const tbl = fnbState.tables.find((t) => t.id === tableId);
       if (!tbl) return;
@@ -2237,6 +2361,426 @@
       }
     },
 
+    // ==================== SPLIT BILL (BAYAR SEBAGIAN) ====================
+    openSplitBillModal(billId) {
+      const bill = fnbState.openBills.find((b) => b.id === billId && b.status === "OPEN");
+      if (!bill || typeof openModal !== "function") {
+        if (typeof showToast === "function") showToast("Open bill meja tidak ditemukan.", "warning");
+        return;
+      }
+
+      const items = bill.items_json || [];
+      if (!items.length) {
+        if (typeof showToast === "function") showToast("Belum ada item untuk di-split.", "warning");
+        return;
+      }
+
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <div>
+              <h3 class="text-base font-black">✂️ Split Bill — Meja ${escapeHtml(bill.table_number)}</h3>
+              <p class="text-[11px] text-slate-400">Pilih item &amp; jumlah yang akan dibayar sekarang. Sisa item tetap tersimpan di meja.</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
+          </div>
+
+          <div class="space-y-2 max-h-72 overflow-y-auto pr-1">
+            ${items
+              .map(
+                (it, idx) => `
+              <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 flex items-center justify-between gap-3">
+                <label class="flex items-center gap-2.5 flex-1 min-w-0 cursor-pointer">
+                  <input type="checkbox" id="split-chk-${idx}" class="w-4 h-4 accent-purple-600 shrink-0" checked />
+                  <div class="min-w-0">
+                    <div class="font-extrabold truncate">${escapeHtml(it.name)}</div>
+                    <div class="text-[11px] text-slate-400">${formatRupiah(it.price)} • Maks qty: <b>${Number(it.qty || 1)}</b></div>
+                  </div>
+                </label>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <span class="text-[10px] text-slate-400">Bayar:</span>
+                  <input type="number" id="split-qty-${idx}" min="1" max="${Number(it.qty || 1)}" value="${Number(it.qty || 1)}" class="w-16 px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-center font-bold" />
+                </div>
+              </div>
+            `
+              )
+              .join("")}
+          </div>
+
+          <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.applySplitBillToPos('${escapeHtml(bill.id)}')" class="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-black cursor-pointer">
+              💳 Lanjut Bayar Item Terpilih
+            </button>
+          </div>
+        </div>
+      `,
+        "max-w-md"
+      );
+    },
+
+    applySplitBillToPos(billId) {
+      const bill = fnbState.openBills.find((b) => b.id === billId && b.status === "OPEN");
+      if (!bill) return;
+
+      const items = bill.items_json || [];
+      const selectedItems = [];
+      const paidIndicesQty = {};
+
+      items.forEach((it, idx) => {
+        const chk = document.getElementById(`split-chk-${idx}`);
+        const qtyInp = document.getElementById(`split-qty-${idx}`);
+        if (!chk || !chk.checked) return;
+
+        const maxQty = Math.max(1, Number(it.qty || 1));
+        const payQty = Math.min(maxQty, Math.max(1, Number(qtyInp?.value || maxQty)));
+
+        paidIndicesQty[idx] = payQty;
+        selectedItems.push({ ...it, qty: payQty });
+      });
+
+      if (!selectedItems.length) {
+        if (typeof showToast === "function") showToast("Pilih minimal 1 item untuk di-split!", "warning");
+        return;
+      }
+
+      fnbState.splitPartialContext = {
+        billId: bill.id,
+        paidIndicesQty
+      };
+      fnbState.activeBillIdForPos = bill.id;
+
+      if (typeof cart !== "undefined") {
+        cart.length = 0;
+        selectedItems.forEach((i) => cart.push(i));
+      }
+      if (Array.isArray(window.cart)) {
+        window.cart.length = 0;
+        selectedItems.forEach((i) => window.cart.push(i));
+      }
+
+      fnbState.isAddonViewActive = false;
+      if (typeof closeModal === "function") closeModal();
+      if (typeof switchModule === "function") switchModule("pos");
+      rerenderPosScreen();
+      if (typeof showToast === "function") {
+        showToast(`Split Bill Meja ${bill.table_number} (${selectedItems.length} item) dimuat ke kasir!`, "success");
+      }
+    },
+
+    // ==================== MOVE TABLE (PINDAH MEJA) ====================
+    openMoveTableModal(fromTableId) {
+      const fromTbl = fnbState.tables.find((t) => t.id === fromTableId);
+      if (!fromTbl || typeof openModal !== "function") return;
+
+      const emptyTables = fnbState.tables.filter((t) => t.id !== fromTableId && t.status === "KOSONG");
+
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <div>
+              <h3 class="text-base font-black">⇄ Pindah Meja — Dari Meja ${escapeHtml(fromTbl.table_number)}</h3>
+              <p class="text-[11px] text-slate-400">Pilih meja kosong tujuan. Open Bill &amp; tiket KDS akan otomatis ikut berpindah.</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg">✕</button>
+          </div>
+
+          ${
+            emptyTables.length === 0
+              ? `<div class="p-6 text-center text-slate-400 font-bold">Tidak ada meja kosong yang tersedia saat ini.</div>`
+              : `<div class="grid grid-cols-3 gap-2 max-h-60 overflow-y-auto">
+                  ${emptyTables
+                    .map(
+                      (t) => `
+                    <button type="button" onclick="window.fnbActions.executeMoveTable('${escapeHtml(fromTbl.id)}', '${escapeHtml(t.id)}')" class="p-3 rounded-xl border border-slate-300 dark:border-slate-700 hover:border-sky-500 hover:bg-sky-500/10 text-center cursor-pointer transition">
+                      <div class="font-black text-sm">Meja ${escapeHtml(t.table_number)}</div>
+                      <div class="text-[10px] text-slate-400">${escapeHtml(t.area_name || "Indoor")}</div>
+                    </button>
+                  `
+                    )
+                    .join("")}
+                </div>`
+          }
+        </div>
+      `,
+        "max-w-md"
+      );
+    },
+
+    async executeMoveTable(fromTableId, toTableId) {
+      const fromTbl = fnbState.tables.find((t) => t.id === fromTableId);
+      const toTbl = fnbState.tables.find((t) => t.id === toTableId);
+      if (!fromTbl || !toTbl) return;
+
+      const now = new Date().toISOString();
+      const bill = fnbState.openBills.find(
+        (b) => b.status === "OPEN" && (b.id === fromTbl.active_bill_id || b.table_number === fromTbl.table_number)
+      );
+
+      if (bill) {
+        bill.table_id = toTbl.id;
+        bill.table_number = toTbl.table_number;
+        bill.customer_name =
+          bill.customer_name === `Meja ${fromTbl.table_number}` ? `Meja ${toTbl.table_number}` : bill.customer_name;
+        bill.updated_at = now;
+      }
+
+      const updatedKds = [];
+      fnbState.kdsOrders.forEach((k) => {
+        if (
+          k.status !== "SELESAI" &&
+          ((bill && k.bill_id === bill.id) || String(k.table_number) === String(fromTbl.table_number))
+        ) {
+          k.table_number = toTbl.table_number;
+          updatedKds.push(k);
+        }
+      });
+
+      toTbl.status = fromTbl.status === "MENUNGGU_BILL" ? "MENUNGGU_BILL" : "TERISI";
+      toTbl.active_bill_id = bill ? bill.id : null;
+      toTbl.updated_at = now;
+
+      fromTbl.status = "KOSONG";
+      fromTbl.active_bill_id = null;
+      fromTbl.updated_at = now;
+
+      saveFnbLocalCache();
+      updateSidebarBadges();
+      if (typeof closeModal === "function") closeModal();
+      renderFnbTablesView();
+
+      try {
+        const sb = getSupaClient();
+        const cleanTenant = getFnbTenantId();
+        if (sb) {
+          await sb.from("artur_tables").upsert(
+            [
+              { ...fromTbl, tenant_id: cleanTenant },
+              { ...toTbl, tenant_id: cleanTenant }
+            ],
+            { onConflict: "id" }
+          );
+          if (bill) {
+            await sb.from("artur_open_bills").upsert({ ...bill, tenant_id: cleanTenant }, { onConflict: "id" });
+          }
+          if (updatedKds.length > 0) {
+            await sb.from("artur_kds_orders").upsert(
+              updatedKds.map((k) => ({ ...k, tenant_id: cleanTenant })),
+              { onConflict: "id" }
+            );
+          }
+        }
+      } catch (e) {}
+
+      if (typeof showToast === "function") {
+        showToast(`Meja ${fromTbl.table_number} berhasil dipindah ke Meja ${toTbl.table_number}!`, "success");
+      }
+    },
+
+    // ==================== JOIN TABLE (GABUNG MEJA) ====================
+    openJoinTableModal(sourceTableId) {
+      const srcTbl = fnbState.tables.find((t) => t.id === sourceTableId);
+      if (!srcTbl || typeof openModal !== "function") return;
+
+      const occupiedTargets = fnbState.tables.filter((t) => {
+        if (t.id === sourceTableId) return false;
+        return fnbState.openBills.some(
+          (b) => b.status === "OPEN" && (b.id === t.active_bill_id || b.table_number === t.table_number)
+        );
+      });
+
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <div>
+              <h3 class="text-base font-black">🔗 Gabung Meja — Dari Meja ${escapeHtml(srcTbl.table_number)}</h3>
+              <p class="text-[11px] text-slate-400">Semua item dari Meja ${escapeHtml(srcTbl.table_number)} akan digabung ke bill meja tujuan.</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg">✕</button>
+          </div>
+
+          ${
+            occupiedTargets.length === 0
+              ? `<div class="p-6 text-center text-slate-400 font-bold">Belum ada meja terisi lain untuk digabungkan.</div>`
+              : `<div class="grid grid-cols-2 gap-2 max-h-60 overflow-y-auto">
+                  ${occupiedTargets
+                    .map((t) => {
+                      const targetBill = fnbState.openBills.find(
+                        (b) => b.status === "OPEN" && (b.id === t.active_bill_id || b.table_number === t.table_number)
+                      );
+                      return `
+                      <button type="button" onclick="window.fnbActions.executeJoinTable('${escapeHtml(srcTbl.id)}', '${escapeHtml(t.id)}')" class="p-3 rounded-xl border border-slate-300 dark:border-slate-700 hover:border-indigo-500 hover:bg-indigo-500/10 text-left cursor-pointer transition">
+                        <div class="font-black text-sm">Meja ${escapeHtml(t.table_number)}</div>
+                        <div class="text-[10px] text-amber-500 font-bold">${formatRupiah(targetBill?.grand_total || targetBill?.subtotal || 0)}</div>
+                        <div class="text-[10px] text-slate-400">${escapeHtml(t.area_name || "Indoor")}</div>
+                      </button>
+                    `;
+                    })
+                    .join("")}
+                </div>`
+          }
+        </div>
+      `,
+        "max-w-md"
+      );
+    },
+
+    async executeJoinTable(sourceTableId, targetTableId) {
+      const srcTbl = fnbState.tables.find((t) => t.id === sourceTableId);
+      const tgtTbl = fnbState.tables.find((t) => t.id === targetTableId);
+      if (!srcTbl || !tgtTbl) return;
+
+      const srcBill = fnbState.openBills.find(
+        (b) => b.status === "OPEN" && (b.id === srcTbl.active_bill_id || b.table_number === srcTbl.table_number)
+      );
+      const tgtBill = fnbState.openBills.find(
+        (b) => b.status === "OPEN" && (b.id === tgtTbl.active_bill_id || b.table_number === tgtTbl.table_number)
+      );
+
+      if (!srcBill || !tgtBill) {
+        if (typeof showToast === "function") showToast("Salah satu meja tidak memiliki Open Bill aktif.", "warning");
+        return;
+      }
+
+      const now = new Date().toISOString();
+
+      const mergedItems = [
+        ...(tgtBill.items_json || []),
+        ...(srcBill.items_json || []).map((it) => ({
+          ...it,
+          note: it.note ? `${it.note} (ex Meja ${srcTbl.table_number})` : `(ex Meja ${srcTbl.table_number})`
+        }))
+      ];
+      tgtBill.items_json = mergedItems;
+      tgtBill.subtotal = mergedItems.reduce((s, x) => s + Number(x.price || 0) * Number(x.qty || 1), 0);
+      tgtBill.grand_total = tgtBill.subtotal;
+      tgtBill.updated_at = now;
+
+      srcBill.status = "MERGED";
+      srcBill.has_unread_qr_order = false;
+      srcBill.updated_at = now;
+      fnbState.recentlyPaidBillIds.set(srcBill.id, Date.now());
+
+      srcTbl.status = "KOSONG";
+      srcTbl.active_bill_id = null;
+      srcTbl.merged_into_table_id = tgtTbl.id;
+      srcTbl.updated_at = now;
+
+      tgtTbl.status = "TERISI";
+      tgtTbl.active_bill_id = tgtBill.id;
+      tgtTbl.updated_at = now;
+
+      saveFnbLocalCache();
+      updateSidebarBadges();
+      if (typeof closeModal === "function") closeModal();
+      renderFnbTablesView();
+
+      try {
+        const sb = getSupaClient();
+        const cleanTenant = getFnbTenantId();
+        if (sb) {
+          await sb.from("artur_open_bills").upsert(
+            [
+              { ...tgtBill, tenant_id: cleanTenant },
+              { ...srcBill, tenant_id: cleanTenant }
+            ],
+            { onConflict: "id" }
+          );
+          await sb.from("artur_tables").upsert(
+            [
+              { ...srcTbl, tenant_id: cleanTenant },
+              { ...tgtTbl, tenant_id: cleanTenant }
+            ],
+            { onConflict: "id" }
+          );
+        }
+      } catch (e) {}
+
+      if (typeof showToast === "function") {
+        showToast(`Meja ${srcTbl.table_number} berhasil digabung ke Meja ${tgtTbl.table_number}!`, "success");
+      }
+    },
+
+    // ==================== VOID / HAPUS ITEM OPEN BILL (WASTE JURNAL) ====================
+    openManageBillItemsModal(billId) {
+      const bill = fnbState.openBills.find((b) => b.id === billId && b.status === "OPEN");
+      if (!bill || typeof openModal !== "function") return;
+      const items = bill.items_json || [];
+
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <div>
+              <h3 class="text-base font-black">🗑️ Kelola / Void Item — Meja ${escapeHtml(bill.table_number)}</h3>
+              <p class="text-[11px] text-slate-400">Pilih "Waste" jika makanan sudah dimasak agar HPP/bahan baku otomatis dijurnal ke Beban Food Waste (5205).</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg">✕</button>
+          </div>
+          <div class="space-y-2 max-h-72 overflow-y-auto">
+            ${
+              items.length === 0
+                ? `<div class="p-6 text-center text-slate-400">Belum ada item.</div>`
+                : items
+                    .map(
+                      (it, idx) => `
+                  <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 flex items-center justify-between gap-2">
+                    <div class="min-w-0">
+                      <div class="font-extrabold truncate">${escapeHtml(it.name)} <span class="text-amber-500">x${Number(it.qty || 1)}</span></div>
+                      <div class="text-[11px] text-slate-400">${formatRupiah(Number(it.price || 0) * Number(it.qty || 1))}</div>
+                    </div>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      <button type="button" onclick="window.fnbActions.voidBillItem('${escapeHtml(bill.id)}', ${idx}, false)" class="px-2.5 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-700 font-bold cursor-pointer">Batal</button>
+                      <button type="button" onclick="window.fnbActions.voidBillItem('${escapeHtml(bill.id)}', ${idx}, true)" class="px-2.5 py-1.5 rounded-lg bg-rose-500/20 text-rose-500 font-bold cursor-pointer">Waste</button>
+                    </div>
+                  </div>
+                `
+                    )
+                    .join("")
+            }
+          </div>
+        </div>
+      `,
+        "max-w-md"
+      );
+    },
+
+    voidBillItem(billId, itemIdx, isCookedWaste) {
+      const bill = fnbState.openBills.find((b) => b.id === billId && b.status === "OPEN");
+      if (!bill || !Array.isArray(bill.items_json) || !bill.items_json[itemIdx]) return;
+
+      const removed = bill.items_json.splice(itemIdx, 1)[0];
+      bill.subtotal = bill.items_json.reduce((s, x) => s + Number(x.price || 0) * Number(x.qty || 1), 0);
+      bill.grand_total = bill.subtotal;
+      bill.updated_at = new Date().toISOString();
+
+      if (isCookedWaste) {
+        postVoidWasteJournal({ item: removed, tableNumber: bill.table_number });
+      }
+
+      if (bill.items_json.length === 0) {
+        finalizePaidOpenBill(bill.id);
+      } else {
+        saveFnbLocalCache();
+        syncFnbToCloud(bill, null);
+        updateSidebarBadges();
+      }
+
+      if (typeof closeModal === "function") closeModal();
+      renderFnbTablesView();
+      if (typeof showToast === "function") {
+        showToast(
+          isCookedWaste
+            ? `"${removed.name}" di-void & dijurnal ke Beban Food Waste (5205).`
+            : `"${removed.name}" dibatalkan dari Meja ${bill.table_number}.`,
+          "info"
+        );
+      }
+    },
+
     openSaveToTableModal() {
       const currentCart = typeof cart !== "undefined" ? cart : window.cart || [];
       if (!currentCart.length) {
@@ -2277,7 +2821,9 @@
 
       const tenant = getFnbTenantId();
       const now = new Date().toISOString();
-      let bill = fnbState.openBills.find((b) => b.id === tbl.active_bill_id && b.status === "OPEN");
+      let bill = fnbState.openBills.find(
+        (b) => b.status === "OPEN" && (b.id === tbl.active_bill_id || b.table_number === tbl.table_number)
+      );
 
       if (!bill) {
         bill = {
@@ -2351,6 +2897,7 @@
         items.forEach((i) => window.cart.push(i));
       }
 
+      fnbState.splitPartialContext = null;
       fnbState.activeBillIdForPos = bill.id;
       fnbState.isAddonViewActive = false;
       if (typeof switchModule === "function") {
@@ -2807,6 +3354,10 @@
         actualQty,
         diff
       });
+
+      // Otomatis buat jurnal penyesuaian persediaan bila ada selisih
+      postStockOpnameAdjustmentJournal({ product: prod, diffQty: diff });
+
       persistCoreStateToCloud();
       updateSidebarBadges();
       renderQuickStockOpnameView();
@@ -2890,25 +3441,40 @@
       if (!prod || typeof openModal !== "function") return;
 
       let pendingImageDataUrl = prod.imageUrl || "";
+      let draftModifiers = Array.isArray(prod.modifiers)
+        ? prod.modifiers.map((m) => ({ name: m.name || "", price: Number(m.price || 0) }))
+        : [];
 
       openModal(
         `
         <div class="p-6 space-y-4 text-xs">
           <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
             <div>
-              <h3 class="text-base font-black">📸 Foto, Grosir, Multi-Satuan &amp; KDS</h3>
+              <h3 class="text-base font-black">📸 Foto, Modifier, Grosir, UoM &amp; KDS</h3>
               <p class="text-[11px] text-slate-400">${escapeHtml(prod.name)}</p>
             </div>
             <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg">✕</button>
           </div>
 
-          <div class="space-y-3">
+          <div class="space-y-3 max-h-[70vh] overflow-y-auto pr-1">
             <div>
               <label class="font-bold block mb-1">URL Gambar Menu / Foto Produk</label>
               <input id="input-menu-image-url" type="text" value="${escapeHtml(
                 prod.imageUrl || ""
               )}" placeholder="https://..." class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
             </div>
+
+            <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/70 space-y-2">
+              <div class="flex items-center justify-between">
+                <label class="font-bold">✨ Modifier / Topping Menu (Opsional)</label>
+                <button type="button" id="btn-add-modifier-row" class="px-2 py-1 rounded-lg bg-cyan-500/20 text-cyan-600 dark:text-cyan-300 text-[10px] font-extrabold cursor-pointer">
+                  + Tambah Modifier
+                </button>
+              </div>
+              <div id="modifier-rows-container" class="space-y-1.5"></div>
+              <p class="text-[10px] text-slate-400">Contoh: Less Sugar (+0), Extra Shot (+5000), Pedas Level 3 (+0)</p>
+            </div>
+
             <div class="grid grid-cols-2 gap-3 p-3 rounded-xl bg-slate-100 dark:bg-slate-800/70">
               <div>
                 <label class="font-bold block mb-1">Grosir Min. Qty</label>
@@ -2961,6 +3527,48 @@
         "max-w-lg"
       );
 
+      const modContainer = document.getElementById("modifier-rows-container");
+      const renderModifierRows = () => {
+        if (!modContainer) return;
+        if (!draftModifiers.length) {
+          modContainer.innerHTML = `<div class="text-[10px] text-slate-400 italic">Belum ada modifier untuk menu ini.</div>`;
+          return;
+        }
+        modContainer.innerHTML = draftModifiers
+          .map(
+            (m, idx) => `
+            <div class="flex items-center gap-2">
+              <input type="text" data-mod-name="${idx}" value="${escapeHtml(m.name)}" placeholder="Nama (mis: Extra Shot)" class="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+              <input type="number" data-mod-price="${idx}" value="${Number(m.price || 0)}" placeholder="+Harga" class="w-24 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              <button type="button" data-mod-del="${idx}" class="px-2 py-1.5 rounded-lg bg-rose-500/15 text-rose-500 font-bold cursor-pointer">✕</button>
+            </div>
+          `
+          )
+          .join("");
+
+        modContainer.querySelectorAll("[data-mod-name]").forEach((inp) => {
+          inp.oninput = (e) => (draftModifiers[Number(inp.dataset.modName)].name = e.target.value);
+        });
+        modContainer.querySelectorAll("[data-mod-price]").forEach((inp) => {
+          inp.oninput = (e) => (draftModifiers[Number(inp.dataset.modPrice)].price = Number(e.target.value || 0));
+        });
+        modContainer.querySelectorAll("[data-mod-del]").forEach((btn) => {
+          btn.onclick = () => {
+            draftModifiers.splice(Number(btn.dataset.modDel), 1);
+            renderModifierRows();
+          };
+        });
+      };
+      renderModifierRows();
+
+      const addModBtn = document.getElementById("btn-add-modifier-row");
+      if (addModBtn) {
+        addModBtn.onclick = () => {
+          draftModifiers.push({ name: "", price: 0 });
+          renderModifierRows();
+        };
+      }
+
       const urlInput = document.getElementById("input-menu-image-url");
       if (urlInput) {
         urlInput.oninput = (e) => {
@@ -2980,11 +3588,14 @@
           prod.wholesalePrice = Number(document.getElementById("input-wholesale-price")?.value || 0);
           prod.purchaseUnit = document.getElementById("input-uom-unit")?.value.trim() || "Karton";
           prod.uomConversion = Math.max(1, Number(document.getElementById("input-uom-qty")?.value || 1));
+          prod.modifiers = draftModifiers
+            .map((m) => ({ name: String(m.name || "").trim(), price: Math.max(0, Number(m.price || 0)) }))
+            .filter((m) => m.name.length > 0);
 
           persistCoreStateToCloud();
           rerenderPosScreen();
           if (typeof showToast === "function") {
-            showToast(`Pengaturan "${prod.name}" (Foto, Grosir & UoM) tersimpan!`, "success");
+            showToast(`Pengaturan "${prod.name}" (Foto, Modifier, Grosir & UoM) tersimpan!`, "success");
           }
           if (typeof closeModal === "function") closeModal();
         };
