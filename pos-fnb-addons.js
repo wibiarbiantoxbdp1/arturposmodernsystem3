@@ -1,22 +1,23 @@
 /* ============================================================================
-- ARTUR POS — F&B, KDS, QR SELF-ORDER, CRM LOYALTY, VOUCHER, OPNAME, ABSENSI
-- File: pos-fnb-addons.js (Version 22.12.2026.3.01)
-- Termasuk:
-  1. Fix Race Condition Status Denah Meja (KOSONG <-> TERISI <-> BOOKED <-> MENUNGGU_BILL)
-  2. Split Bill, Move Table, Join Table & Void/Waste Item (Jurnal 5205)
-  3. Editor Modifier Menu & Resep Bahan Baku (BOM) + Auto-Deduct & Low Stock Alert
-  4. Sinkronisasi Katalog Menu ke Supabase (artur_products) untuk QR Self-Order
-  5. Buka / Tutup Shift Kasir (Cash Drawer, Kas Masuk/Keluar, Z-Report)
-  6. Pre-Bill (Bill Sementara), Checker Dapur & Diskon Per Item / Persentase
-  7. Voucher Lanjutan (Min. Belanja, Diskon % + Maks. Potongan, Kuota Pakai)
-  8. Reservasi Meja (Status BOOKED + Check-In & Link WhatsApp)
-  9. Analitik Jam Ramai (Peak Hour), Menu Paling Menguntungkan & Laporan Waste
-- ============================================================================ */
+ * ARTUR POS — F&B, KDS, QR SELF-ORDER, CRM LOYALTY, VOUCHER, OPNAME, ABSENSI
+ * File: pos-fnb-addons.js (Version 22.12.2026.3.02)
+ * Perbaikan & Fitur Lengkap:
+ *  1. Fix Race Condition Status Denah Meja (KOSONG <-> TERISI <-> BOOKED <-> MENUNGGU_BILL)
+ *  2. Split Bill, Move Table, Join Table & Void/Waste Item (Jurnal 5205)
+ *  3. Editor Modifier Menu, Harga Grosir/UoM & Resep Bahan Baku (BOM) + Auto-Deduct
+ *  4. Sinkronisasi Katalog Menu ke Supabase (artur_products) untuk QR Self-Order
+ *  5. Buka / Tutup Shift Kasir (Cash Drawer, Kas Masuk/Keluar, Z-Report)
+ *  6. Pre-Bill (Bill Sementara), Checker Dapur & Diskon Per Item / Persentase
+ *  7. Voucher Lanjutan (Min. Belanja, Diskon % + Maks. Potongan, Kuota Pakai)
+ *  8. Reservasi Meja (Status BOOKED + Check-In & Link WhatsApp)
+ *  9. Analitik Jam Ramai (Peak Hour), Menu Paling Menguntungkan & Laporan Waste
+ * 10. Full Cleanup Merge Error: Jurnal Hybrid, QR Self-Order, Absensi & Stock Opname
+ * ============================================================================ */
 
 (function () {
   "use strict";
 
-  const ARTUR_FNB_VERSION = "22.12.2026.3.01";
+  const ARTUR_FNB_VERSION = "22.12.2026.3.02";
   const ARTUR_FNB_BUILD_DATE = "2026-12-22";
   window.ARTUR_FNB_VERSION = ARTUR_FNB_VERSION;
 
@@ -24,6 +25,17 @@
   const DEFAULT_SUPA_URL = "https://hzhvldpfzivjkkffzayl.supabase.co";
   const DEFAULT_SUPA_KEY =
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imh6aHZsZHBmeml2amtrZmZ6YXlsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzYzNzM0ODIsImV4cCI6MjA5MTk0OTQ4Mn0.3R0s6s91X7V-9k-3N7lW0p_f2j5k_p9q3m6z8x2w4v0";
+
+  const CUSTOM_TAB_IDS = [
+    "fnb_tables",
+    "fnb_kds",
+    "crm_members",
+    "fnb_vouchers",
+    "fnb_stock_opname",
+    "fnb_attendance",
+    "fnb_shift",
+    "fnb_analytics"
+  ];
 
   const fnbState = {
     initialized: false,
@@ -57,7 +69,9 @@
     pollTickCount: 0,
     catalogSyncInFlight: false,
     catalogSyncDirty: false,
-    lastCatalogSyncAt: 0
+    lastCatalogSyncAt: 0,
+    _opnameStream: null,
+    _opnameScanTimer: null
   };
 
   // ==========================================================================
@@ -81,13 +95,15 @@
     } catch (e) {}
     if (window.supabaseClient) return window.supabaseClient;
     if (window.supabase && typeof window.supabase.createClient === "function") {
-      const st = getCoreAppState();
-      const url = (st?.config?.supabaseUrl || DEFAULT_SUPA_URL).trim();
-      const key = (st?.config?.supabaseKey || DEFAULT_SUPA_KEY).trim();
-      if (url && key) {
-        window.supabaseClient = window.supabase.createClient(url, key);
-        return window.supabaseClient;
-      }
+      try {
+        const st = getCoreAppState();
+        const url = (st?.config?.supabaseUrl || DEFAULT_SUPA_URL).trim();
+        const key = (st?.config?.supabaseKey || DEFAULT_SUPA_KEY).trim();
+        if (url && key) {
+          window.supabaseClient = window.supabase.createClient(url, key);
+          return window.supabaseClient;
+        }
+      } catch (e) {}
     }
     return null;
   }
@@ -129,6 +145,12 @@
     return "pos";
   }
 
+  function safePromise(maybePromise) {
+    try {
+      Promise.resolve(maybePromise).catch(() => {});
+    } catch (e) {}
+  }
+
   function persistCoreStateToCloud() {
     try {
       if (typeof saveState === "function") {
@@ -157,38 +179,14 @@
         return;
       }
       const tab = getActiveTabName();
-      if (tab === "fnb_tables") {
-        renderFnbTablesView();
-        return;
-      }
-      if (tab === "fnb_kds") {
-        renderFnbKdsView();
-        return;
-      }
-      if (tab === "crm_members") {
-        renderCrmMembersView();
-        return;
-      }
-      if (tab === "fnb_vouchers") {
-        renderVouchersAndBundlesView();
-        return;
-      }
-      if (tab === "fnb_stock_opname") {
-        renderQuickStockOpnameView();
-        return;
-      }
-      if (tab === "fnb_attendance") {
-        renderStaffAttendanceView();
-        return;
-      }
-      if (tab === "fnb_shift") {
-        renderCashShiftView();
-        return;
-      }
-      if (tab === "fnb_analytics") {
-        renderAnalyticsAndWasteView();
-        return;
-      }
+      if (tab === "fnb_tables") return renderFnbTablesView();
+      if (tab === "fnb_kds") return renderFnbKdsView();
+      if (tab === "crm_members") return renderCrmMembersView();
+      if (tab === "fnb_vouchers") return renderVouchersAndBundlesView();
+      if (tab === "fnb_stock_opname") return renderQuickStockOpnameView();
+      if (tab === "fnb_attendance") return renderStaffAttendanceView();
+      if (tab === "fnb_shift") return renderCashShiftView();
+      if (tab === "fnb_analytics") return renderAnalyticsAndWasteView();
       if (typeof renderCurrentModule === "function") {
         renderCurrentModule();
       }
@@ -463,12 +461,10 @@
     injectHybridModeHeaderControl();
   }
 
-  function resolveProductDivision(productOrItem) {
+  function resolveProductDivision(productOrItem, catalogOverride) {
     if (!productOrItem) return "RETAIL";
-    const st = getCoreAppState();
-    const prod = (st?.products || []).find(
-      (p) => String(p.id) === String(productOrItem.productId || productOrItem.id)
-    );
+    const list = Array.isArray(catalogOverride) ? catalogOverride : (getCoreAppState()?.products || []);
+    const prod = list.find((p) => String(p.id) === String(productOrItem.productId || productOrItem.id));
     const explicitDiv = String(productOrItem.itemDivision || prod?.itemDivision || "").toUpperCase();
     if (explicitDiv === "FNB" || explicitDiv === "RETAIL") return explicitDiv;
 
@@ -650,7 +646,6 @@
     let fnbCogs = 0;
 
     (tx.items || []).forEach((it) => {
-      // Abaikan baris potongan poin/voucher (harga negatif) dalam proporsi gross item
       if (Number(it.price || 0) < 0) return;
       const div = resolveProductDivision(it);
       const lineGross = Number(it.price || 0) * Number(it.qty || 1);
@@ -715,6 +710,17 @@
       const modeTag =
         retailCreditRev > 0 && fnbCreditRev > 0 ? "Hybrid Ritel+F&B" : fnbCreditRev > 0 ? "Divisi F&B" : "Divisi Ritel";
       st.journals.unshift({
+        id: journalRef,
+        ref: journalRef,
+        txId: tx.id || "",
+        date: tx.date || new Date().toISOString(),
+        description: `Penjualan ${modeTag} (${tx.invoice || tx.id || "-"}) — ${tx.paymentMethod || "CASH"}`,
+        entries
+      });
+      persistCoreStateToCloud();
+    }
+  }
+
   function postVoidWasteJournal({ item, tableNumber, reason }) {
     const st = getCoreAppState();
     if (!st || !item) return;
@@ -762,29 +768,38 @@
     persistCoreStateToCloud();
   }
 
-  function postVoidWasteJournal({ item, tableNumber }) {
+  function postStockOpnameAdjustmentJournal({ product, diffQty, division }) {
     const st = getCoreAppState();
-    if (!st || !Array.isArray(st.journals) || !item) return;
-    const prod = (st.products || []).find((p) => String(p.id) === String(item.productId || item.id));
-    const unitCost = Number(item.cost || prod?.cost || 0);
-    const qty = Math.max(1, Number(item.qty || 1));
-    const amount = unitCost * qty;
+    if (!st || !Array.isArray(st.journals) || !product || !diffQty || diffQty === 0) return;
+
+    const unitCost = Number(product.cost || 0);
+    const amount = Math.abs(diffQty) * unitCost;
     if (amount <= 0) return;
 
-    const isFnb = resolveProductDivision(item) === "FNB";
+    const isFnb = String(division || resolveProductDivision(product)).toUpperCase() === "FNB";
     const invCode = isFnb ? "1302" : "1301";
     const invName = isFnb ? "Persediaan Bahan Baku & Kemasan (F&B)" : "Persediaan Barang Dagang (Ritel)";
-    const refId = `JRN-WST-${Date.now()}`;
+    const expCode = isFnb ? "5205" : "5101";
+    const expName = isFnb ? "Beban Food Waste, Spoilage & Void Dapur" : "Harga Pokok Penjualan (HPP) - Ritel";
+    const refId = `JRN-OPN-${Date.now()}-${Math.floor(Math.random() * 900 + 100)}`;
+
+    const entries =
+      diffQty < 0
+        ? [
+            { accountCode: expCode, accountName: expName, debit: amount, credit: 0 },
+            { accountCode: invCode, accountName: invName, debit: 0, credit: amount }
+          ]
+        : [
+            { accountCode: invCode, accountName: invName, debit: amount, credit: 0 },
+            { accountCode: expCode, accountName: expName, debit: 0, credit: amount }
+          ];
 
     st.journals.unshift({
       id: refId,
       ref: refId,
       date: new Date().toISOString(),
-      description: `Void / Food Waste Dapur: ${item.name} x${qty} (Meja ${tableNumber || "-"})`,
-      entries: [
-        { accountCode: "5205", accountName: "Beban Food Waste, Spoilage & Void Dapur", debit: amount, credit: 0 },
-        { accountCode: invCode, accountName: invName, debit: 0, credit: amount }
-      ]
+      description: `Penyesuaian Stock Opname: ${product.name} (${diffQty > 0 ? "+" : ""}${diffQty})`,
+      entries
     });
     persistCoreStateToCloud();
   }
@@ -965,7 +980,6 @@
         const nowMs = Date.now();
 
         billRes.data.forEach((cloudBill) => {
-          // Anti race-condition: abaikan bill yang baru saja dibayar / di-merge dalam 15 detik terakhir
           const paidAt = fnbState.recentlyPaidBillIds.get(cloudBill.id);
           if (paidAt && nowMs - paidAt < 15000) return;
 
@@ -1000,7 +1014,6 @@
             matchedTbl.reservation_json = null;
           }
 
-          // Auto-deduct BOM untuk pesanan QR Self-Order baru yang belum dipotong bahannya
           if (
             normalizedBill.source === "QR_SELF_ORDER" &&
             normalizedBill.bom_deducted === false &&
@@ -1015,11 +1028,9 @@
             if (bomRes.deductedCount > 0) {
               syncProductsCatalogToCloud();
             }
-            sb.from("artur_open_bills")
-              .update({ bom_deducted: true })
-              .eq("id", normalizedBill.id)
-              .then(() => {})
-              .catch(() => {});
+            safePromise(
+              sb.from("artur_open_bills").update({ bom_deducted: true }).eq("id", normalizedBill.id)
+            );
           }
         });
 
@@ -1163,7 +1174,6 @@
         minRedeemPoints: 10
       };
     }
-    // Normalisasi skema voucher lama agar kompatibel dengan Voucher Lanjutan
     st.vouchers.forEach((v) => {
       if (!v.discountType) v.discountType = "FIXED";
       if (v.discountValue === undefined) v.discountValue = Number(v.discountAmount || 0);
@@ -1218,7 +1228,6 @@
         updated_at: nowIso
       }));
 
-      // Upsert per batch 100 item agar aman di ukuran payload HTTP
       for (let i = 0; i < payload.length; i += 100) {
         const chunk = payload.slice(i, i + 100);
         const { error } = await sb.from("artur_products").upsert(chunk, { onConflict: "id" });
@@ -1357,7 +1366,6 @@
           touchedMaterials.push(mat);
           deductedCount += 1;
         } else {
-          // Fallback bila resep merujuk ke item lain di st.products
           const refProd = products.find((p) => String(p.id) === String(line.materialId || line.productId || line.id));
           if (refProd) {
             refProd.stock = Math.max(0, Math.round((Number(refProd.stock || 0) - totalDeduct) * 1000) / 1000);
@@ -1445,7 +1453,7 @@
   }
 
   // ==========================================================================
-  // 5C. HELPER VOUCHER LANJUTAN, PRE-BILL & SHIFT KASIR
+  // 5C. HELPER VOUCHER LANJUTAN, PRE-BILL, SHIFT KASIR & LOYALTY
   // ==========================================================================
   function getVoucherQuota(v) {
     const q = Number(v?.quota ?? 1);
@@ -1565,7 +1573,6 @@
     const expectedCash = Math.round(Number(shift.openingCash || 0) + cashSales + cashIn - cashOut);
     return { cashSales, nonCashSales, totalTxCount, cashIn, cashOut, expectedCash };
   }
-  }
 
   function processMemberLoyaltyOnCheckout(tx) {
     const st = getCoreAppState();
@@ -1596,20 +1603,29 @@
   }
 
   // ==========================================================================
-  // 6. KDS MULTI-STATION TICKET BUILDER & OPEN BILL LOGIC (FIXED MEJA KOSONG)
+  // 6. KDS MULTI-STATION TICKET BUILDER & OPEN BILL LOGIC
   // ==========================================================================
-  function createMultiStationKdsTickets({ tenantId, billId, tableNumber, orderType, items, notes, now }) {
-    const st = getCoreAppState();
-    const products = st?.products || [];
-    const currentMode = getActiveBusinessMode();
+  function createMultiStationKdsTickets({
+    tenantId,
+    billId,
+    tableNumber,
+    orderType,
+    items,
+    notes,
+    now,
+    catalogProducts
+  }) {
+    const products = Array.isArray(catalogProducts) ? catalogProducts : (getCoreAppState()?.products || []);
+    const currentMode = catalogProducts ? "FNB" : getActiveBusinessMode();
     const groupedByStation = {};
 
     (items || []).forEach((it) => {
-      if (currentMode === "HYBRID" && resolveProductDivision(it) === "RETAIL") {
+      if (!it || Number(it.price || 0) < 0 || it.isBillDiscountLine || it.isVoucherLine) return;
+      if (currentMode === "HYBRID" && resolveProductDivision(it, products) === "RETAIL") {
         return;
       }
-      const prod = products.find((p) => p.id === (it.productId || it.id));
-      const station = (it.station || prod?.kdsStation || "KITCHEN").toUpperCase();
+      const prod = products.find((p) => String(p.id) === String(it.productId || it.id));
+      const station = String(it.station || prod?.kdsStation || "KITCHEN").toUpperCase();
       if (!groupedByStation[station]) groupedByStation[station] = [];
       groupedByStation[station].push({ ...it, station });
     });
@@ -1650,7 +1666,6 @@
       bill.updated_at = now;
     }
 
-    // Pastikan meja langsung KOSONG baik dicocokkan lewat active_bill_id maupun table_number
     const clearedTableIds = [];
     fnbState.tables.forEach((t) => {
       const matchById = t.active_bill_id && t.active_bill_id === billId;
@@ -1664,7 +1679,6 @@
       }
     });
 
-    // Tutup juga semua bill OPEN lain yang masih nyangkut di nomor meja yang sama (khusus QR self-order ganda)
     if (targetTableNum) {
       fnbState.openBills.forEach((b) => {
         if (b.status === "OPEN" && String(b.table_number || "").trim().toUpperCase() === targetTableNum) {
@@ -1684,7 +1698,7 @@
     const cleanTenant = getFnbTenantId();
     try {
       if (sb) {
-        if (targetTableNum) {
+        if (targetTableNum && bill?.table_number) {
           await sb
             .from("artur_open_bills")
             .update({ status: "PAID", has_unread_qr_order: false, updated_at: now })
@@ -1730,7 +1744,7 @@
       } else {
         bill.items_json = remaining;
         bill.subtotal = remaining.reduce((s, x) => s + Number(x.price || 0) * Number(x.qty || 1), 0);
-        bill.grand_total = bill.subtotal;
+        bill.grand_total = computeBillTotals(bill).grandTotal;
         bill.updated_at = new Date().toISOString();
         fnbState.activeBillIdForPos = null;
         saveFnbLocalCache();
@@ -1845,29 +1859,6 @@
     setB("badge-fnb-analytics", wasteCount);
   }
 
-  function updateSidebarBadges() {
-    const st = getCoreAppState();
-    const activeBills = fnbState.openBills.filter((b) => b.status === "OPEN").length;
-    const activeKds = fnbState.kdsOrders.filter((k) => k.status !== "SELESAI").length;
-    const membersCount = (st?.members || []).length;
-    const voucherCount =
-      (st?.vouchers || []).filter((v) => !v.used && !isPromoExpired(v.validUntil)).length +
-      (st?.comboBundles || []).filter((b) => !isPromoExpired(b.validUntil)).length;
-    const opnameCount = (st?.stockOpnameLogs || []).length;
-    const attCount = (st?.attendanceLogs || []).length;
-
-    const setB = (id, val) => {
-      const el = document.getElementById(id);
-      if (el) el.textContent = String(val);
-    };
-    setB("badge-fnb-tables", activeBills);
-    setB("badge-fnb-kds", activeKds);
-    setB("badge-crm-members", membersCount);
-    setB("badge-fnb-vouchers", voucherCount);
-    setB("badge-fnb-opname", opnameCount);
-    setB("badge-fnb-attendance", attCount);
-  }
-
   function injectPosFnbActionBar() {
     const checkoutBtn =
       document.querySelector("button[onclick*='completeCheckout']") ||
@@ -1947,7 +1938,9 @@
       ...(tx.items || []).map((i) => `${i.name} x${i.qty} = ${formatRupiah(i.price * i.qty)}`),
       `------------------------`,
       `*TOTAL: ${formatRupiah(tx.total)}*`,
-      memberObj ? `Member: ${memberObj.name} (+${earnedPts} Poin | Saldo: ${memberObj.points} Poin)` : ""
+      memberObj
+        ? `Member: ${memberObj.name} (+${earnedPts} Poin${usedPts ? `, Tukar -${usedPts}` : ""} | Saldo: ${memberObj.points} Poin)`
+        : ""
     ]
       .filter(Boolean)
       .join("\n");
@@ -1974,7 +1967,7 @@
         </div>
         <div class="flex justify-end gap-2">
           <a href="${waUrl}" target="_blank" rel="noopener" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold">📲 Kirim Struk WhatsApp</a>
-          <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold">Selesai</button>
+          <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">Selesai</button>
         </div>
       </div>
     `,
@@ -2460,7 +2453,7 @@
   }
 
   // ==========================================================================
-  // 10C. HALAMAN STOCK OPNAME CEPAT VIA HP / SCAN
+  // 10C. HALAMAN STOCK OPNAME CEPAT VIA HP / SCAN & BAHAN BAKU BOM
   // ==========================================================================
   function renderQuickStockOpnameView() {
     const container = document.getElementById("module-container");
@@ -2787,7 +2780,6 @@
     const txs = (st?.transactions || []).filter((t) => inPeriod(t.date));
     const wasteLogs = (st?.wasteLogs || []).filter((w) => inPeriod(w.date));
 
-    // Gabungkan data jurnal lama akun 5205 yang belum ada di wasteLogs
     const knownRefs = new Set(wasteLogs.map((w) => w.ref).filter(Boolean));
     (st?.journals || []).forEach((j) => {
       if (!inPeriod(j.date) || knownRefs.has(j.ref)) return;
@@ -2822,7 +2814,6 @@
     const totalWasteCost = wasteLogs.reduce((s, w) => s + Number(w.totalCost || 0), 0);
     const totalWasteQty = wasteLogs.reduce((s, w) => s + Number(w.qty || 1), 0);
 
-    // Hitung jam ramai (00–23)
     const hours = Array.from({ length: 24 }, (_, h) => ({ hour: h, txCount: 0, revenue: 0 }));
     txs.forEach((t) => {
       const d = new Date(t.date || 0);
@@ -2834,7 +2825,6 @@
     const maxHourTx = Math.max(1, ...hours.map((h) => h.txCount));
     const peakHourObj = hours.reduce((best, cur) => (cur.txCount > best.txCount ? cur : best), hours[0]);
 
-    // Hitung menu paling menguntungkan
     const menuMap = new Map();
     const products = st?.products || [];
     txs.forEach((t) => {
@@ -3015,6 +3005,78 @@
   }
 
   // ==========================================================================
+  // 10F. HALAMAN ABSENSI SELFIE KASIR & KARYAWAN
+  // ==========================================================================
+  function renderStaffAttendanceView() {
+    const container = document.getElementById("module-container");
+    if (!container) return;
+    const st = getCoreAppState();
+    const logs = st?.attendanceLogs || [];
+
+    container.innerHTML = `
+      <div class="space-y-5 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-xl font-black tracking-tight">📸 Absensi Selfie Kasir &amp; Karyawan</h2>
+            <p class="text-xs text-slate-400">Catat jam masuk (Clock-In) dan pulang (Clock-Out) beserta bukti foto selfie langsung dari HP / tablet kasir.</p>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" onclick="window.fnbActions.openAttendanceSelfieModal('CLOCK_IN')" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold cursor-pointer">
+              🟢 Clock-In (Masuk)
+            </button>
+            <button type="button" onclick="window.fnbActions.openAttendanceSelfieModal('CLOCK_OUT')" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-extrabold cursor-pointer">
+              🔴 Clock-Out (Pulang)
+            </button>
+          </div>
+        </div>
+
+        <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-100 dark:bg-slate-800/80 text-[11px] uppercase font-black">
+              <tr>
+                <th class="p-3">Foto</th>
+                <th class="p-3">Nama Karyawan</th>
+                <th class="p-3">Jenis</th>
+                <th class="p-3">Waktu</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+              ${
+                logs.length === 0
+                  ? `<tr><td colspan="4" class="p-8 text-center text-slate-400">Belum ada riwayat absensi karyawan.</td></tr>`
+                  : logs
+                      .map(
+                        (a) => `
+                  <tr>
+                    <td class="p-3">
+                      ${
+                        a.photoData
+                          ? `<img src="${escapeHtml(a.photoData)}" alt="Selfie ${escapeHtml(a.staffName)}" class="w-11 h-11 rounded-xl object-cover border border-slate-300 dark:border-slate-700" />`
+                          : `<div class="w-11 h-11 rounded-xl bg-slate-200 dark:bg-slate-800 flex items-center justify-center text-lg">👤</div>`
+                      }
+                    </td>
+                    <td class="p-3 font-extrabold">${escapeHtml(a.staffName || "-")}</td>
+                    <td class="p-3">
+                      <span class="px-2.5 py-0.5 rounded-full text-[10px] font-black ${
+                        a.type === "CLOCK_IN" ? "bg-emerald-500/20 text-emerald-500" : "bg-rose-500/20 text-rose-500"
+                      }">
+                        ${a.type === "CLOCK_IN" ? "MASUK" : "PULANG"}
+                      </span>
+                    </td>
+                    <td class="p-3 font-mono">${new Date(a.timestamp || Date.now()).toLocaleString("id-ID")}</td>
+                  </tr>
+                `
+                      )
+                      .join("")
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  // ==========================================================================
   // 11. DIGITAL SELF-ORDER QR MENU (SYNC DARI SUPABASE artur_products)
   // ==========================================================================
   async function launchCustomerQrOrderScreen() {
@@ -3050,12 +3112,539 @@
           </div>
         </header>
 
-        <div id="qr-toast" class="hidden fixed top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 text-xs font-black shadow-xl"></div>
+        <div id="qr-toast" class="hidden fixed top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-emerald-500 text-slate-950 text-xs font-black shadow-xl max-w-[90%] text-center"></div>
         <div id="qr-catalog-status" class="max-w-2xl mx-auto px-4 pt-3 text-[11px] text-slate-400">⏳ Memuat katalog menu terbaru...</div>
 
         <main id="qr-menu-grid-container" class="max-w-2xl mx-auto p-4 grid grid-cols-1 sm:grid-cols-2 gap-3"></main>
         <footer class="max-w-2xl mx-auto px-4 pb-6 text-center text-[10px] font-mono text-slate-600">ARTUR POS v${ARTUR_FNB_VERSION}</footer>
+
+        <!-- Floating Cart Bar -->
+        <div id="qr-cart-bar" class="hidden fixed bottom-3 left-1/2 -translate-x-1/2 z-40 w-[94%] max-w-2xl">
+          <button type="button" id="btn-qr-open-cart" class="w-full px-4 py-3.5 rounded-2xl bg-gradient-to-r from-cyan-500 to-emerald-500 text-slate-950 font-black text-sm shadow-2xl flex items-center justify-between cursor-pointer">
+            <span id="qr-cart-bar-count">0 item</span>
+            <span>Lihat Pesanan &amp; Kirim →</span>
+            <span id="qr-cart-bar-total">Rp 0</span>
+          </button>
+        </div>
+
+        <!-- Modal Modifier -->
+        <div id="qr-mod-modal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-3">
+          <div class="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 p-5 space-y-4 text-xs">
+            <div class="flex items-start justify-between gap-2 border-b border-slate-800 pb-3">
+              <div>
+                <h3 id="qr-mod-title" class="text-base font-black">Pilih Topping / Catatan</h3>
+                <div id="qr-mod-base-price" class="text-amber-400 font-bold mt-0.5">Rp 0</div>
+              </div>
+              <button type="button" id="btn-qr-mod-close" class="p-1.5 rounded-lg bg-slate-800 cursor-pointer">✕</button>
+            </div>
+            <div id="qr-mod-options" class="space-y-2 max-h-52 overflow-y-auto"></div>
+            <div>
+              <label class="block font-bold mb-1 text-slate-300">Catatan untuk Dapur (Opsional)</label>
+              <input id="qr-mod-note" type="text" placeholder="Contoh: Es sedikit, tidak pakai sambal" class="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white" />
+            </div>
+            <button type="button" id="btn-qr-mod-add" class="w-full py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black cursor-pointer">
+              + Tambah ke Pesanan
+            </button>
+          </div>
+        </div>
+
+        <!-- Modal Cart & Kirim Pesanan -->
+        <div id="qr-cart-modal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-3">
+          <div class="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 p-5 space-y-4 text-xs max-h-[88vh] flex flex-col">
+            <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+              <h3 class="text-base font-black">🧾 Pesanan Meja ${escapeHtml(qrTable)}</h3>
+              <button type="button" id="btn-qr-cart-close" class="p-1.5 rounded-lg bg-slate-800 cursor-pointer">✕</button>
+            </div>
+            <div id="qr-cart-items-list" class="space-y-2 overflow-y-auto flex-1 pr-1"></div>
+            <div class="space-y-2 border-t border-slate-800 pt-3">
+              <div>
+                <label class="block font-bold mb-1 text-slate-300">Nama Anda (Opsional)</label>
+                <input id="qr-guest-name" type="text" placeholder="Tamu Meja ${escapeHtml(qrTable)}" class="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white" />
+              </div>
+              <div class="flex justify-between items-center text-sm font-black">
+                <span>Total Sementara</span>
+                <span id="qr-cart-modal-total" class="text-amber-400">Rp 0</span>
+              </div>
+              <button type="button" id="btn-qr-submit-order" class="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm cursor-pointer">
+                🚀 Kirim Pesanan ke Dapur
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const showQrToast = (msg, isError = false) => {
+      const toastEl = document.getElementById("qr-toast");
+      if (!toastEl) return;
+      toastEl.textContent = msg;
+      toastEl.className = `fixed top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl ${
+        isError ? "bg-rose-500 text-white" : "bg-emerald-500 text-slate-950"
+      } text-xs font-black shadow-xl max-w-[90%] text-center`;
+      setTimeout(() => toastEl.classList.add("hidden"), 3200);
+    };
+
+    const renderQrCartBar = () => {
+      const bar = document.getElementById("qr-cart-bar");
+      if (!bar) return;
+      const totalQty = qrCart.reduce((s, c) => s + Number(c.qty || 1), 0);
+      const totalPrice = qrCart.reduce((s, c) => s + Number(c.price || 0) * Number(c.qty || 1), 0);
+      if (totalQty <= 0) {
+        bar.classList.add("hidden");
+        return;
+      }
+      bar.classList.remove("hidden");
+      const cntEl = document.getElementById("qr-cart-bar-count");
+      const totEl = document.getElementById("qr-cart-bar-total");
+      if (cntEl) cntEl.textContent = `${totalQty} item`;
+      if (totEl) totEl.textContent = formatRupiah(totalPrice);
+    };
+
+    const renderQrCartModal = () => {
+      const listEl = document.getElementById("qr-cart-items-list");
+      const totEl = document.getElementById("qr-cart-modal-total");
+      if (!listEl) return;
+      if (!qrCart.length) {
+        listEl.innerHTML = `<div class="p-6 text-center text-slate-400">Keranjang masih kosong.</div>`;
+        if (totEl) totEl.textContent = formatRupiah(0);
+        return;
+      }
+      listEl.innerHTML = qrCart
+        .map(
+          (item, idx) => `
+          <div class="p-3 rounded-xl bg-slate-800/80 flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <div class="font-extrabold truncate">${escapeHtml(item.name)}</div>
+              ${item.selectedModifiersText ? `<div class="text-[10px] text-cyan-400">+ ${escapeHtml(item.selectedModifiersText)}</div>` : ""}
+              ${item.note ? `<div class="text-[10px] text-amber-400 italic">${escapeHtml(item.note)}</div>` : ""}
+              <div class="text-[11px] text-slate-300 font-mono mt-0.5">${formatRupiah(item.price)}</div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" data-qr-cart-dec="${idx}" class="w-7 h-7 rounded-lg bg-slate-700 font-black cursor-pointer">-</button>
+              <span class="w-6 text-center font-black">${item.qty}</span>
+              <button type="button" data-qr-cart-inc="${idx}" class="w-7 h-7 rounded-lg bg-cyan-500 text-slate-950 font-black cursor-pointer">+</button>
+            </div>
+          </div>
+        `
+        )
+        .join("");
+
+      const totalPrice = qrCart.reduce((s, c) => s + Number(c.price || 0) * Number(c.qty || 1), 0);
+      if (totEl) totEl.textContent = formatRupiah(totalPrice);
+
+      listEl.querySelectorAll("[data-qr-cart-dec]").forEach((btn) => {
+        btn.onclick = () => {
+          const i = Number(btn.getAttribute("data-qr-cart-dec"));
+          if (qrCart[i]) {
+            qrCart[i].qty -= 1;
+            if (qrCart[i].qty <= 0) qrCart.splice(i, 1);
+            renderQrCartModal();
+            renderQrCartBar();
+            renderQrProductsGrid();
+          }
+        };
+      });
+      listEl.querySelectorAll("[data-qr-cart-inc]").forEach((btn) => {
+        btn.onclick = () => {
+          const i = Number(btn.getAttribute("data-qr-cart-inc"));
+          if (qrCart[i]) {
+            qrCart[i].qty += 1;
+            renderQrCartModal();
+            renderQrCartBar();
+            renderQrProductsGrid();
+          }
+        };
+      });
+    };
+
+    const addItemToQrCart = (prod, selectedMods = [], note = "") => {
+      const modPrice = selectedMods.reduce((s, m) => s + Number(m.price || 0), 0);
+      const modsText = selectedMods.map((m) => m.name).join(", ");
+      const key = `${prod.id}__${modsText}__${note}`;
+      const existing = qrCart.find((c) => c._key === key);
+      if (existing) {
+        existing.qty += 1;
+      } else {
+        qrCart.push({
+          _key: key,
+          productId: String(prod.id),
+          name: String(prod.name || "Menu"),
+          price: Number(prod.price || 0) + modPrice,
+          cost: Number(prod.cost || 0),
+          qty: 1,
+          note: note || "",
+          selectedModifiers: selectedMods,
+          selectedModifiersText: modsText,
+          station: String(prod.kdsStation || "KITCHEN").toUpperCase(),
+          itemDivision: prod.itemDivision || "FNB",
+          bom: Array.isArray(prod.bom) ? prod.bom : []
+        });
+      }
+      renderQrCartBar();
+      renderQrProductsGrid();
+    };
+
+    const openQrModifierSheet = (prod) => {
+      activeModProduct = prod;
+      const modal = document.getElementById("qr-mod-modal");
+      const titleEl = document.getElementById("qr-mod-title");
+      const priceEl = document.getElementById("qr-mod-base-price");
+      const optsEl = document.getElementById("qr-mod-options");
+      const noteEl = document.getElementById("qr-mod-note");
+      if (!modal || !optsEl) return;
+
+      if (titleEl) titleEl.textContent = prod.name;
+      if (priceEl) priceEl.textContent = formatRupiah(prod.price);
+      if (noteEl) noteEl.value = "";
+      optsEl.innerHTML = (prod.modifiers || [])
+        .map(
+          (m, idx) => `
+          <label class="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-800 border border-slate-700 cursor-pointer">
+            <span class="flex items-center gap-2 font-bold">
+              <input type="checkbox" class="qr-mod-chk w-4 h-4 accent-cyan-400" data-mod-idx="${idx}" />
+              <span>${escapeHtml(m.name)}</span>
+            </span>
+            <span class="font-mono text-amber-400">${Number(m.price || 0) > 0 ? `+${formatRupiah(m.price)}` : "Gratis"}</span>
+          </label>
+        `
+        )
+        .join("");
+      modal.classList.remove("hidden");
+    };
+
+    const renderQrProductsGrid = () => {
+      const gridContainer = document.getElementById("qr-menu-grid-container");
+      if (!gridContainer) return;
+
+      const filtered = products.filter((p) => {
+        if (activeCategory !== "ALL" && String(p.category || "Umum") !== activeCategory) return false;
+        if (!searchKeyword) return true;
+        return (
+          String(p.name || "").toLowerCase().includes(searchKeyword) ||
+          String(p.category || "").toLowerCase().includes(searchKeyword)
+        );
+      });
+
+      if (!filtered.length) {
+        gridContainer.innerHTML = `<div class="col-span-full p-10 text-center text-xs text-slate-400 rounded-2xl border border-dashed border-slate-800">Menu tidak ditemukan atau belum disinkronkan oleh kasir.</div>`;
+        return;
+      }
+
+      gridContainer.innerHTML = filtered
+        .map((p) => {
+          const matchingItems = qrCart.filter((c) => String(c.productId) === String(p.id));
+          const qty = matchingItems.reduce((s, x) => s + Number(x.qty || 1), 0);
+          const hasModifiers = Array.isArray(p.modifiers) && p.modifiers.length > 0;
+          return `
+            <div class="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 flex flex-col justify-between gap-3">
+              <div class="flex gap-3">
+                ${
+                  p.imageUrl
+                    ? `<img src="${escapeHtml(p.imageUrl)}" onerror="this.onerror=null;this.src='https://placehold.co/120x120/1e293b/38bdf8?text=MENU';" class="w-16 h-16 rounded-xl object-cover shrink-0 bg-slate-800" />`
+                    : `<div class="w-16 h-16 rounded-xl bg-slate-800 flex items-center justify-center text-2xl shrink-0">🍽️</div>`
+                }
+                <div class="min-w-0">
+                  <div class="flex items-center gap-1.5">
+                    <div class="font-extrabold text-sm truncate">${escapeHtml(p.name)}</div>
+                    ${p.isBestSeller ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[9px] font-black shrink-0">★ TOP</span>` : ""}
+                  </div>
+                  <div class="text-[11px] text-slate-400 line-clamp-2 mt-0.5">${escapeHtml(p.description || p.category || "Menu favorit")}</div>
+                  <div class="text-sm font-black text-amber-400 mt-1">${formatRupiah(p.price)}</div>
+                </div>
+              </div>
+              <div class="flex items-center justify-between gap-2 pt-1">
+                ${
+                  hasModifiers
+                    ? `<span class="text-[10px] text-cyan-400 font-bold">✨ Bisa pilih topping</span>`
+                    : `<span class="text-[10px] text-slate-500">${escapeHtml(p.category || "Umum")}</span>`
+                }
+                <button type="button" data-qr-add="${escapeHtml(String(p.id))}" class="px-3.5 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-black cursor-pointer">
+                  ${qty > 0 ? `+ Tambah (${qty})` : "+ Tambah"}
+                </button>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+      gridContainer.querySelectorAll("[data-qr-add]").forEach((btn) => {
+        btn.onclick = () => {
+          const pid = btn.getAttribute("data-qr-add");
+          const prod = products.find((x) => String(x.id) === String(pid));
+          if (!prod) return;
+          if (Array.isArray(prod.modifiers) && prod.modifiers.length > 0) {
+            openQrModifierSheet(prod);
+          } else {
+            addItemToQrCart(prod, [], "");
+            showQrToast(`${prod.name} ditambahkan`);
+          }
+        };
+      });
+    };
+
+    const renderQrCategories = () => {
+      const catEl = document.getElementById("qr-category-pills");
+      if (!catEl) return;
+      const cats = ["ALL", ...Array.from(new Set(products.map((p) => String(p.category || "Umum"))))];
+      catEl.innerHTML = cats
+        .map(
+          (c) => `<button type="button" data-qr-cat="${escapeHtml(c)}" class="px-3 py-1 rounded-full text-[11px] font-extrabold shrink-0 cursor-pointer ${
+            activeCategory === c ? "bg-cyan-500 text-slate-950" : "bg-slate-800 text-slate-300"
+          }">${escapeHtml(c === "ALL" ? "Semua" : c)}</button>`
+        )
+        .join("");
+      catEl.querySelectorAll("[data-qr-cat]").forEach((btn) => {
+        btn.onclick = () => {
+          activeCategory = btn.getAttribute("data-qr-cat") || "ALL";
+          renderQrCategories();
+          renderQrProductsGrid();
+        };
+      });
+    };
+
+    // Event bindings halaman QR
+    document.getElementById("qr-search-input")?.addEventListener("input", (e) => {
+      searchKeyword = String(e.target.value || "").trim().toLowerCase();
+      renderQrProductsGrid();
+    });
+
+    document.getElementById("btn-qr-mod-close")?.addEventListener("click", () => {
+      document.getElementById("qr-mod-modal")?.classList.add("hidden");
+    });
+
+    document.getElementById("btn-qr-mod-add")?.addEventListener("click", () => {
+      if (!activeModProduct) return;
+      const selectedMods = [];
+      document.querySelectorAll(".qr-mod-chk:checked").forEach((chk) => {
+        const mod = (activeModProduct.modifiers || [])[Number(chk.getAttribute("data-mod-idx"))];
+        if (mod) selectedMods.push(mod);
+      });
+      const note = document.getElementById("qr-mod-note")?.value.trim() || "";
+      addItemToQrCart(activeModProduct, selectedMods, note);
+      document.getElementById("qr-mod-modal")?.classList.add("hidden");
+      showQrToast(`${activeModProduct.name} ditambahkan`);
+    });
+
+    document.getElementById("btn-qr-open-cart")?.addEventListener("click", () => {
+      renderQrCartModal();
+      document.getElementById("qr-cart-modal")?.classList.remove("hidden");
+    });
+
+    document.getElementById("btn-qr-cart-close")?.addEventListener("click", () => {
+      document.getElementById("qr-cart-modal")?.classList.add("hidden");
+    });
+
+    document.getElementById("btn-qr-call-waiter")?.addEventListener("click", async () => {
+      const sb = getSupaClient();
+      if (!sb) {
+        showQrToast("Koneksi server tidak tersedia.", true);
+        return;
+      }
+      try {
+        const now = new Date().toISOString();
+        const { data: existingTbls } = await sb
+          .from("artur_tables")
+          .select("*")
+          .eq("tenant_id", qrTenant)
+          .eq("table_number", String(qrTable))
+          .limit(1);
+        const existingTbl = Array.isArray(existingTbls) && existingTbls[0] ? existingTbls[0] : null;
+        await sb.from("artur_tables").upsert(
+          {
+            ...(existingTbl || {}),
+            id: existingTbl?.id || `${qrTenant}-TBL-${String(qrTable).padStart(2, "0")}`,
+            tenant_id: qrTenant,
+            table_number: String(qrTable),
+            status: "MENUNGGU_BILL",
+            updated_at: now
+          },
+          { onConflict: "id" }
+        );
+        showQrToast("🔔 Pelayan telah dipanggil! Mohon tunggu sebentar.");
+      } catch (e) {
+        showQrToast("Gagal memanggil pelayan. Silakan coba lagi.", true);
+      }
+    });
+
+    const submitBtn = document.getElementById("btn-qr-submit-order");
+    if (submitBtn) {
+      submitBtn.onclick = async () => {
+        if (!qrCart.length) return;
+        const sb = getSupaClient();
+        if (!sb) {
+          showQrToast("Koneksi Cloud tidak tersedia.", true);
+          return;
+        }
+        submitBtn.disabled = true;
+        submitBtn.textContent = "⏳ Mengirim ke Dapur...";
+        try {
+          const now = new Date().toISOString();
+          const guestName =
+            document.getElementById("qr-guest-name")?.value.trim() || `Tamu QR Meja ${qrTable}`;
+          const { data: existingTbls } = await sb
+            .from("artur_tables")
+            .select("*")
+            .eq("tenant_id", qrTenant)
+            .eq("table_number", String(qrTable))
+            .limit(1);
+          const existingTbl = Array.isArray(existingTbls) && existingTbls[0] ? existingTbls[0] : null;
+          const tblId = existingTbl?.id || `${qrTenant}-TBL-${String(qrTable).padStart(2, "0")}`;
+
+          const { data: existingBills } = await sb
+            .from("artur_open_bills")
+            .select("*")
+            .eq("tenant_id", qrTenant)
+            .eq("table_number", String(qrTable))
+            .eq("status", "OPEN")
+            .limit(1);
+          const existingBill = Array.isArray(existingBills) && existingBills[0] ? existingBills[0] : null;
+
+          const cleanNewItems = qrCart.map(({ _key, ...rest }) => rest);
+          const billId = existingBill?.id || `BILL-${Date.now()}`;
+          const mergedItems = existingBill
+            ? [...(existingBill.items_json || []), ...cleanNewItems]
+            : cleanNewItems;
+          const subtotal = mergedItems.reduce((s, x) => s + Number(x.price || 0) * Number(x.qty || 1), 0);
+
+          await sb.from("artur_open_bills").upsert(
+            {
+              id: billId,
+              tenant_id: qrTenant,
+              table_id: tblId,
+              table_number: String(qrTable),
+              customer_name: existingBill?.customer_name || guestName,
+              status: "OPEN",
+              source: "QR_SELF_ORDER",
+              has_unread_qr_order: true,
+              bom_deducted: false,
+              items_json: mergedItems,
+              subtotal,
+              grand_total: subtotal,
+              opened_at: existingBill?.opened_at || now,
+              updated_at: now
+            },
+            { onConflict: "id" }
+          );
+
+          await sb.from("artur_tables").upsert(
+            {
+              ...(existingTbl || {}),
+              id: tblId,
+              tenant_id: qrTenant,
+              table_number: String(qrTable),
+              status: "TERISI",
+              active_bill_id: billId,
+              updated_at: now
+            },
+            { onConflict: "id" }
+          );
+
+          const kdsTickets = createMultiStationKdsTickets({
+            tenantId: qrTenant,
+            billId,
+            tableNumber: String(qrTable),
+            orderType: "DINE_IN",
+            items: cleanNewItems,
+            notes: `QR Self-Order: ${guestName}`,
+            now,
+            catalogProducts: products
+          });
+          if (kdsTickets.length > 0) {
+            await sb.from("artur_kds_orders").upsert(kdsTickets, { onConflict: "id" });
+          }
+
+          qrCart = [];
+          renderQrCartBar();
+          renderQrCartModal();
+          renderQrProductsGrid();
+          document.getElementById("qr-cart-modal")?.classList.add("hidden");
+          submitBtn.textContent = "✅ Pesanan Terkirim!";
+          showQrToast("🎉 Pesanan Anda berhasil dikirim ke dapur!");
+          setTimeout(() => {
+            submitBtn.disabled = false;
+            submitBtn.textContent = "🚀 Kirim Pesanan ke Dapur";
+          }, 3000);
+        } catch (e) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = "🚀 Kirim Pesanan ke Dapur";
+          showQrToast("Gagal mengirim pesanan. Silakan coba lagi.", true);
+        }
+      };
+    }
+
+    // Tarik katalog menu terbaru dari Supabase artur_products
+    const statusEl = document.getElementById("qr-catalog-status");
+    try {
+      const sb = getSupaClient();
+      if (sb && qrTenant && qrTenant !== "DEFAULT_TENANT") {
+        const { data, error } = await sb
+          .from("artur_products")
+          .select("*")
+          .eq("tenant_id", qrTenant)
+          .eq("is_active", true)
+          .order("is_best_seller", { ascending: false })
+          .order("name", { ascending: true });
+
+        if (!error && Array.isArray(data) && data.length > 0) {
+          products = data.map((row) => ({
+            id: row.product_id || row.id,
+            name: row.name,
+            category: row.category || "Umum",
+            price: Number(row.price || 0),
+            cost: Number(row.cost || 0),
+            stock: Number(row.stock || 0),
+            imageUrl: row.image_url || "",
+            description: row.description || "",
+            itemDivision: row.item_division || "FNB",
+            kdsStation: row.kds_station || "KITCHEN",
+            isBestSeller: Boolean(row.is_best_seller),
+            modifiers: Array.isArray(row.modifiers_json) ? row.modifiers_json : [],
+            bom: Array.isArray(row.bom_json) ? row.bom_json : []
+          }));
+          if (statusEl) statusEl.textContent = `✅ ${products.length} menu live tersinkron dari Cloud`;
+        } else if (statusEl) {
+          statusEl.textContent = products.length
+            ? `ℹ️ Menampilkan ${products.length} menu lokal`
+            : `⚠️ Katalog Cloud kosong — minta kasir klik "Sinkron Katalog QR"`;
+        }
+      } else if (statusEl) {
+        statusEl.textContent = "";
+      }
+    } catch (e) {
+      if (statusEl) statusEl.textContent = products.length ? `ℹ️ Menampilkan ${products.length} menu offline` : "";
+    }
+
+    renderQrCategories();
+    renderQrProductsGrid();
+  }
+
+  // ==========================================================================
+  // 12. PUBLIC ACTIONS (window.fnbActions)
+  // ==========================================================================
+  window.fnbActions = {
+    setTableAreaFilter(area) {
+      fnbState.activeTableAreaFilter = area || "ALL";
+      renderFnbTablesView();
+    },
+
+    acknowledgeAlertAndOpenTable(tableNumber, billId) {
+      document.getElementById("fnb-floating-alert-banner")?.remove();
+      const now = new Date().toISOString();
+      if (tableNumber) {
+        const tbl = fnbState.tables.find(
+          (t) => String(t.table_number || "").trim().toUpperCase() === String(tableNumber).trim().toUpperCase()
+        );
+        if (tbl && tbl.status === "MENUNGGU_BILL") {
+          tbl.status = tbl.active_bill_id ? "TERISI" : "KOSONG";
+          tbl.updated_at = now;
+          syncTablesToCloud([tbl]);
+        }
+      }
+      if (billId) {
+        const bill = fnbState.openBills.find((b) => b.id === billId);
+        if (bill) {
           bill.has_unread_qr_order = false;
+          bill.updated_at = now;
           syncFnbToCloud(bill, null);
         }
       }
@@ -3122,7 +3711,7 @@
       fnbState.tables = fnbState.tables.filter((t) => t.id !== tableId);
       saveFnbLocalCache();
       const sb = getSupaClient();
-      if (sb) sb.from("artur_tables").delete().eq("id", tableId).then(() => {}).catch(() => {});
+      if (sb) safePromise(sb.from("artur_tables").delete().eq("id", tableId));
       renderFnbTablesView();
     },
 
@@ -3201,37 +3790,37 @@
     openSplitBillModal(billId) {
       const bill = fnbState.openBills.find((b) => b.id === billId && b.status === "OPEN");
       if (!bill || typeof openModal !== "function") {
-      const filtered = products.filter((p) => {
-        if (activeCategory !== "ALL" && String(p.category || "Umum") !== activeCategory) return false;
-        if (!searchKeyword) return true;
-        return (
-          String(p.name || "").toLowerCase().includes(searchKeyword) ||
-          String(p.category || "").toLowerCase().includes(searchKeyword)
-        );
-      });
-
-      if (!filtered.length) {
-        gridContainer.innerHTML = `<div class="col-span-full p-10 text-center text-xs text-slate-400 rounded-2xl border border-dashed border-slate-800">Menu tidak ditemukan atau belum disinkronkan oleh kasir.</div>`;
+        if (typeof showToast === "function") showToast("Open bill meja tidak ditemukan.", "warning");
         return;
       }
 
-      gridContainer.innerHTML = filtered
-        .map((p) => {
-          const matchingItems = qrCart.filter((c) => String(c.productId) === String(p.id));
-          const qty = matchingItems.reduce((s, x) => s + x.qty, 0);
-          const hasModifiers = Array.isArray(p.modifiers) && p.modifiers.length > 0;
-          return `
-            <div class="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 flex flex-col justify-between gap-3">
-              <div class="flex gap-3">
-                ${
-                  p.imageUrl
-                    ? `<img src="${escapeHtml(p.imageUrl)}" onerror="this.onerror=null;this.src='https://placehold.co/120x120/1e293b/38bdf8?text=MENU';" class="w-16 h-16 rounded-xl object-cover shrink-0 bg-slate-800" />`
-                    : `<div class="w-16 h-16 rounded-xl bg-slate-800 flex items-center justify-center text-2xl shrink-0">🍽️</div>`
-                }
-                <div class="min-w-0">
-                  <div class="flex items-center gap-1.5">
-                    <div class="font-extrabold text-sm truncate">${escapeHtml(p.name)}</div>
-                    ${p.isBestSeller ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[9px] font-black shrink-0">★ TOP</span>` : ""}
+      const items = bill.items_json || [];
+      if (!items.length) {
+        if (typeof showToast === "function") showToast("Belum ada item untuk di-split.", "warning");
+        return;
+      }
+
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <div>
+              <h3 class="text-base font-black">✂️ Split Bill — Meja ${escapeHtml(bill.table_number)}</h3>
+              <p class="text-[11px] text-slate-400">Pilih item &amp; jumlah yang akan dibayar sekarang. Sisa item tetap tersimpan di meja.</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+
+          <div class="space-y-2 max-h-72 overflow-y-auto pr-1">
+            ${items
+              .map(
+                (it, idx) => `
+              <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 flex items-center justify-between gap-3">
+                <label class="flex items-center gap-2.5 flex-1 min-w-0 cursor-pointer">
+                  <input type="checkbox" id="split-chk-${idx}" class="w-4 h-4 accent-purple-600 shrink-0" checked />
+                  <div class="min-w-0">
+                    <div class="font-extrabold truncate">${escapeHtml(it.name)}</div>
+                    <div class="text-[11px] text-slate-400">${formatRupiah(it.price)} • Maks qty: <b>${Number(it.qty || 1)}</b></div>
                   </div>
                 </label>
                 <div class="flex items-center gap-1.5 shrink-0">
@@ -3491,14 +4080,18 @@
         }))
       ];
       tgtBill.items_json = mergedItems;
-      tgtBill.subtotal = mergedItems.reduce((s, x) => s + Number(x.price || 0) * Number(x.qty || 1), 0);
-      tgtBill.grand_total = tgtBill.subtotal;
+      const totals = computeBillTotals(tgtBill);
+      tgtBill.subtotal = totals.grossItems;
+      tgtBill.grand_total = totals.grandTotal;
       tgtBill.updated_at = now;
 
       srcBill.status = "MERGED";
       srcBill.has_unread_qr_order = false;
       srcBill.updated_at = now;
       fnbState.recentlyPaidBillIds.set(srcBill.id, Date.now());
+
+      const srcNumKey = String(srcTbl.table_number || "").trim().toUpperCase();
+      if (srcNumKey) fnbState.recentlyClearedTableNumbers.set(srcNumKey, Date.now());
 
       srcTbl.status = "KOSONG";
       srcTbl.active_bill_id = null;
@@ -3508,6 +4101,19 @@
       tgtTbl.status = "TERISI";
       tgtTbl.active_bill_id = tgtBill.id;
       tgtTbl.updated_at = now;
+
+      // Alihkan juga tiket KDS aktif dari meja asal ke meja tujuan
+      const updatedKds = [];
+      fnbState.kdsOrders.forEach((k) => {
+        if (
+          k.status !== "SELESAI" &&
+          (k.bill_id === srcBill.id || String(k.table_number) === String(srcTbl.table_number))
+        ) {
+          k.bill_id = tgtBill.id;
+          k.table_number = tgtTbl.table_number;
+          updatedKds.push(k);
+        }
+      });
 
       saveFnbLocalCache();
       updateSidebarBadges();
@@ -3519,95 +4125,26 @@
         const cleanTenant = getFnbTenantId();
         if (sb) {
           await sb.from("artur_open_bills").upsert(
-          {
-            id: billId,
-            tenant_id: qrTenant,
-            table_id: `${qrTenant}-TBL-${String(qrTable).padStart(2, "0")}`,
-            table_number: String(qrTable),
-            customer_name: `Tamu QR Meja ${qrTable}`,
-            status: "OPEN",
-            source: "QR_SELF_ORDER",
-            has_unread_qr_order: true,
-            bom_deducted: false,
-            items_json: qrCart,
-            subtotal,
-            grand_total: subtotal,
-            opened_at: now,
-            updated_at: now
-          },
-          { onConflict: "id" }
-        );
-        setTimeout(() => {
-          submitBtn.textContent = "🚀 Kirim Pesanan ke Dapur";
-        }, 4000);
-      };
-    }
-
-    const renderQrCategories = () => {
-      const catEl = document.getElementById("qr-category-pills");
-      if (!catEl) return;
-      const cats = ["ALL", ...Array.from(new Set(products.map((p) => String(p.category || "Umum"))))];
-      catEl.innerHTML = cats
-        .map(
-          (c) => `<button type="button" data-qr-cat="${escapeHtml(c)}" class="px-3 py-1 rounded-full text-[11px] font-extrabold shrink-0 cursor-pointer ${
-            activeCategory === c ? "bg-cyan-500 text-slate-950" : "bg-slate-800 text-slate-300"
-          }">${escapeHtml(c === "ALL" ? "Semua" : c)}</button>`
-        )
-        .join("");
-      catEl.querySelectorAll("[data-qr-cat]").forEach((btn) => {
-        btn.onclick = () => {
-          activeCategory = btn.getAttribute("data-qr-cat") || "ALL";
-          renderQrCategories();
-          renderQrProductsGrid();
-        };
-      });
-    };
-
-    // Tarik katalog menu terbaru dari Supabase artur_products agar selalu tampil di HP tamu
-    const statusEl = document.getElementById("qr-catalog-status");
-    try {
-      const sb = getSupaClient();
-      if (sb && qrTenant && qrTenant !== "DEFAULT_TENANT") {
-        const { data, error } = await sb
-          .from("artur_products")
-          .select("*")
-          .eq("tenant_id", qrTenant)
-          .eq("is_active", true)
-          .order("is_best_seller", { ascending: false })
-          .order("name", { ascending: true });
-
-        if (!error && Array.isArray(data) && data.length > 0) {
-          products = data.map((row) => ({
-            id: row.product_id || row.id,
-            name: row.name,
-            category: row.category || "Umum",
-            price: Number(row.price || 0),
-            cost: Number(row.cost || 0),
-            stock: Number(row.stock || 0),
-            imageUrl: row.image_url || "",
-            description: row.description || "",
-            itemDivision: row.item_division || "FNB",
-            kdsStation: row.kds_station || "KITCHEN",
-            isBestSeller: Boolean(row.is_best_seller),
-            modifiers: Array.isArray(row.modifiers_json) ? row.modifiers_json : [],
-            bom: Array.isArray(row.bom_json) ? row.bom_json : []
-          }));
-          if (statusEl) statusEl.textContent = `✅ ${products.length} menu live tersinkron dari Cloud`;
-        } else if (statusEl) {
-          statusEl.textContent = products.length
-            ? `ℹ️ Menampilkan ${products.length} menu lokal`
-            : `⚠️ Katalog Cloud kosong — minta kasir klik "Sinkron Katalog QR"`;
+            [
+              { ...tgtBill, tenant_id: cleanTenant },
+              { ...srcBill, tenant_id: cleanTenant }
+            ],
+            { onConflict: "id" }
+          );
+          await sb.from("artur_tables").upsert(
+            [
+              { ...srcTbl, tenant_id: cleanTenant },
+              { ...tgtTbl, tenant_id: cleanTenant }
+            ],
+            { onConflict: "id" }
+          );
+          if (updatedKds.length > 0) {
+            await sb.from("artur_kds_orders").upsert(
+              updatedKds.map((k) => ({ ...k, tenant_id: cleanTenant })),
+              { onConflict: "id" }
+            );
+          }
         }
-      } else if (statusEl) {
-        statusEl.textContent = "";
-      }
-    } catch (e) {
-      if (statusEl) statusEl.textContent = products.length ? `ℹ️ Menampilkan ${products.length} menu offline` : "";
-    }
-
-    renderQrCategories();
-    renderQrProductsGrid();
-  }
       } catch (e) {}
 
       if (typeof showToast === "function") {
@@ -3713,7 +4250,7 @@
             ${fnbState.tables
               .map(
                 (t) => `
-              <button type="button" onclick="window.fnbActions.commitCartToTable('${t.id}')" class="p-3 rounded-xl border border-slate-300 dark:border-slate-700 hover:border-amber-500 text-center font-black cursor-pointer">
+              <button type="button" onclick="window.fnbActions.commitCartToTable('${escapeHtml(t.id)}')" class="p-3 rounded-xl border border-slate-300 dark:border-slate-700 hover:border-amber-500 text-center font-black cursor-pointer">
                 <div>Meja ${escapeHtml(t.table_number)}</div>
                 <div class="text-[10px] font-normal text-slate-400">${escapeHtml(t.status)}</div>
               </button>
@@ -3756,12 +4293,22 @@
         fnbState.openBills.push(bill);
       }
 
-      const clonedItems = JSON.parse(JSON.stringify(currentCart));
-      deductBomIngredientsForItems(clonedItems, `Meja ${tbl.table_number}`);
+      const clonedItems = JSON.parse(JSON.stringify(currentCart)).filter((it) => !it.isBillDiscountLine);
+      const isEditingSameBill = fnbState.activeBillIdForPos && fnbState.activeBillIdForPos === bill.id;
+      const newItemsOnly = clonedItems.filter((it) => !it.bomDeducted && Number(it.price || 0) >= 0);
+
+      if (newItemsOnly.length > 0) {
+        deductBomIngredientsForItems(newItemsOnly, `Meja ${tbl.table_number}`);
+      }
       clonedItems.forEach((it) => {
+        if (it.basePriceBeforeDisc !== undefined) {
+          it.price = it.basePriceBeforeDisc;
+          delete it.basePriceBeforeDisc;
+        }
         if (Number(it.price || 0) >= 0) it.bomDeducted = true;
       });
-      bill.items_json = [...(bill.items_json || []), ...clonedItems];
+
+      bill.items_json = isEditingSameBill ? clonedItems : [...(bill.items_json || []), ...clonedItems];
       bill.subtotal = bill.items_json.reduce((s, x) => s + Number(x.price || 0) * Number(x.qty || 1), 0);
       bill.grand_total = computeBillTotals(bill).grandTotal;
       bill.updated_at = now;
@@ -3770,15 +4317,18 @@
       tbl.active_bill_id = bill.id;
       tbl.updated_at = now;
 
-      const kdsTickets = createMultiStationKdsTickets({
-        tenantId: tenant,
-        billId: bill.id,
-        tableNumber: tbl.table_number,
-        orderType: "DINE_IN",
-        items: clonedItems,
-        notes: `Meja ${tbl.table_number}`,
-        now
-      });
+      const itemsForKds = isEditingSameBill ? newItemsOnly : clonedItems;
+      const kdsTickets = itemsForKds.length
+        ? createMultiStationKdsTickets({
+            tenantId: tenant,
+            billId: bill.id,
+            tableNumber: tbl.table_number,
+            orderType: "DINE_IN",
+            items: itemsForKds,
+            notes: `Meja ${tbl.table_number}`,
+            now
+          })
+        : [];
       kdsTickets.forEach((tkt) => fnbState.kdsOrders.unshift(tkt));
 
       if (typeof cart !== "undefined") cart.length = 0;
@@ -3789,14 +4339,19 @@
       syncFnbToCloud(bill, kdsTickets[0] || null);
       if (kdsTickets.length > 1) {
         const sb = getSupaClient();
-        if (sb) sb.from("artur_kds_orders").upsert(kdsTickets, { onConflict: "id" }).then(() => {}).catch(() => {});
+        if (sb) safePromise(sb.from("artur_kds_orders").upsert(kdsTickets, { onConflict: "id" }));
       }
 
       updateSidebarBadges();
       if (typeof closeModal === "function") closeModal();
       rerenderPosScreen();
       if (typeof showToast === "function") {
-        showToast(`Pesanan tersimpan di Meja ${tbl.table_number} & dikirim ke KDS!`, "success");
+        showToast(
+          kdsTickets.length
+            ? `Pesanan tersimpan di Meja ${tbl.table_number} & dikirim ke KDS!`
+            : `Open Bill Meja ${tbl.table_number} berhasil diperbarui!`,
+          "success"
+        );
       }
     },
 
@@ -3869,7 +4424,7 @@
       tickets.forEach((t) => fnbState.kdsOrders.unshift(t));
       saveFnbLocalCache();
       const sb = getSupaClient();
-      if (sb) sb.from("artur_kds_orders").upsert(tickets, { onConflict: "id" }).then(() => {}).catch(() => {});
+      if (sb) safePromise(sb.from("artur_kds_orders").upsert(tickets, { onConflict: "id" }));
       updateSidebarBadges();
       if (typeof showToast === "function") {
         showToast(`${tickets.length} tiket KDS berhasil dikirim ke Dapur/Barista!`, "success");
@@ -3885,7 +4440,7 @@
 
       saveFnbLocalCache();
       const sb = getSupaClient();
-      if (sb) sb.from("artur_kds_orders").upsert(ord, { onConflict: "id" }).then(() => {}).catch(() => {});
+      if (sb) safePromise(sb.from("artur_kds_orders").upsert(ord, { onConflict: "id" }));
       updateSidebarBadges();
       renderFnbKdsView();
     },
@@ -4799,10 +5354,10 @@
         diff
       });
 
-      // Otomatis buat jurnal penyesuaian persediaan bila ada selisih
       postStockOpnameAdjustmentJournal({ product: prod, diffQty: diff });
 
       persistCoreStateToCloud();
+      syncProductsCatalogToCloud([prod]);
       updateSidebarBadges();
       renderQuickStockOpnameView();
       document.getElementById("opname-barcode-input")?.focus();
@@ -4821,7 +5376,7 @@
           <input id="inp-att-name" type="text" placeholder="Nama Kasir / Karyawan" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
           <input id="inp-att-photo" type="file" accept="image/*" capture="user" class="w-full text-[11px]" />
           <div class="flex justify-end gap-2">
-            <button type="button" onclick="window.fnbActions.saveAttendanceSelfie('${type}')" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">Simpan Absensi</button>
+            <button type="button" onclick="window.fnbActions.saveAttendanceSelfie('${escapeHtml(type)}')" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">Simpan Absensi</button>
           </div>
         </div>
       `,
@@ -4831,7 +5386,10 @@
 
     saveAttendanceSelfie(type) {
       const staffName = document.getElementById("inp-att-name")?.value.trim();
-      if (!staffName) return;
+      if (!staffName) {
+        if (typeof showToast === "function") showToast("Nama karyawan wajib diisi!", "warning");
+        return;
+      }
       const fileInput = document.getElementById("inp-att-photo");
       const file = fileInput?.files?.[0];
       const saveLog = (photoData) => {
@@ -4911,11 +5469,15 @@
           </div>
 
           <div class="space-y-3 max-h-[70vh] overflow-y-auto pr-1">
-            <div>
-              <label class="font-bold block mb-1">URL Gambar Menu / Foto Produk</label>
+            <div class="space-y-2">
+              <label class="font-bold block">URL Gambar Menu / Upload Foto Produk</label>
               <input id="input-menu-image-url" type="text" value="${escapeHtml(
                 prod.imageUrl || ""
               )}" placeholder="https://..." class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+              <div class="flex items-center gap-3">
+                <input id="input-menu-image-file" type="file" accept="image/*" class="text-[11px] flex-1" />
+                <img id="preview-menu-image" src="${escapeHtml(prod.imageUrl || "")}" class="${prod.imageUrl ? "" : "hidden"} w-12 h-12 rounded-xl object-cover border border-slate-300 dark:border-slate-700 shrink-0" />
+              </div>
             </div>
 
             <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/70 space-y-2">
@@ -4939,6 +5501,12 @@
               <div id="bom-rows-container" class="space-y-1.5"></div>
               <p class="text-[10px] text-slate-400">Tambah daftar bahan di menu <b>Stock Opname Cepat → Bahan Baku</b> terlebih dahulu.</p>
             </div>
+
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 p-3 rounded-xl bg-slate-100 dark:bg-slate-800/70">
+              <div>
+                <label class="font-bold block mb-1">Min. Qty Grosir</label>
+                <input id="input-wholesale-min" type="number" value="${Number(prod.wholesaleMinQty || 0)}" placeholder="Misal: 10" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
               <div>
                 <label class="font-bold block mb-1">Harga Grosir (Rp)</label>
                 <input id="input-wholesale-price" type="number" value="${Number(prod.wholesalePrice || 0)}" placeholder="Misal: 9200" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
@@ -4952,12 +5520,14 @@
                 <input id="input-uom-qty" type="number" value="${Number(prod.uomConversion || 1)}" placeholder="12 atau 24" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
               </div>
             </div>
+
             <div>
               <label class="font-bold block mb-1">Deskripsi Singkat Menu</label>
               <textarea id="input-menu-description" rows="2" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">${escapeHtml(
                 prod.description || ""
               )}</textarea>
             </div>
+
             <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
               <div class="flex flex-wrap items-center gap-2">
                 <label class="text-[11px] font-extrabold text-slate-600 dark:text-slate-300">Divisi Bisnis:</label>
@@ -4985,6 +5555,35 @@
       `,
         "max-w-lg"
       );
+
+      const urlInp = document.getElementById("input-menu-image-url");
+      const fileInp = document.getElementById("input-menu-image-file");
+      const previewImg = document.getElementById("preview-menu-image");
+      if (urlInp) {
+        urlInp.oninput = (e) => {
+          pendingImageDataUrl = String(e.target.value || "").trim();
+          if (previewImg) {
+            previewImg.src = pendingImageDataUrl;
+            previewImg.classList.toggle("hidden", !pendingImageDataUrl);
+          }
+        };
+      }
+      if (fileInp) {
+        fileInp.onchange = (e) => {
+          const f = e.target.files?.[0];
+          if (!f) return;
+          const reader = new FileReader();
+          reader.onload = () => {
+            pendingImageDataUrl = String(reader.result || "");
+            if (urlInp) urlInp.value = pendingImageDataUrl;
+            if (previewImg) {
+              previewImg.src = pendingImageDataUrl;
+              previewImg.classList.remove("hidden");
+            }
+          };
+          reader.readAsDataURL(f);
+        };
+      }
 
       const modContainer = document.getElementById("modifier-rows-container");
       const renderModifierRows = () => {
@@ -5020,13 +5619,10 @@
       };
       renderModifierRows();
 
-      const addModBtn = document.getElementById("btn-add-modifier-row");
-      if (addModBtn) {
-        addModBtn.onclick = () => {
-          draftModifiers.push({ name: "", price: 0 });
-          renderModifierRows();
-        };
-      }
+      document.getElementById("btn-add-modifier-row")?.addEventListener("click", () => {
+        draftModifiers.push({ name: "", price: 0 });
+        renderModifierRows();
+      });
 
       const bomContainer = document.getElementById("bom-rows-container");
       const renderBomRows = () => {
@@ -5077,13 +5673,10 @@
       };
       renderBomRows();
 
-      const addBomBtn = document.getElementById("btn-add-bom-row");
-      if (addBomBtn) {
-        addBomBtn.onclick = () => {
-          draftBom.push({ materialId: "", name: "", qty: 1, unit: "" });
-          renderBomRows();
-        };
-      }
+      document.getElementById("btn-add-bom-row")?.addEventListener("click", () => {
+        draftBom.push({ materialId: "", name: "", qty: 1, unit: "" });
+        renderBomRows();
+      });
 
       const saveMediaBtn = document.getElementById("btn-save-menu-media");
       if (saveMediaBtn) {
@@ -5523,7 +6116,7 @@
           </div>
           <div class="flex justify-end gap-2">
             <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
-            <button type="button" onclick="window.fnbActions.saveCashMovement('${type}')" class="px-4 py-2 rounded-xl ${isOut ? "bg-amber-500 text-navy-950" : "bg-emerald-600 text-white"} font-black cursor-pointer">Simpan</button>
+            <button type="button" onclick="window.fnbActions.saveCashMovement('${escapeHtml(type)}')" class="px-4 py-2 rounded-xl ${isOut ? "bg-amber-500 text-navy-950" : "bg-emerald-600 text-white"} font-black cursor-pointer">Simpan</button>
           </div>
         </div>
       `,
@@ -5542,7 +6135,6 @@
       if (!Array.isArray(shift.movements)) shift.movements = [];
       shift.movements.unshift({ id: "MV-" + Date.now(), type, amount, note, date: new Date().toISOString() });
 
-      // Posting jurnal kas keluar operasional (5209 / 1101)
       const st = getCoreAppState();
       if (type === "KAS_KELUAR" && st && Array.isArray(st.journals)) {
         const refId = `JRN-PETTY-${Date.now()}`;
@@ -5614,7 +6206,6 @@
       shift.status = "CLOSED";
       shift.closedAt = new Date().toISOString();
 
-      // Jurnal selisih kas bila tidak balance
       const st = getCoreAppState();
       if (variance !== 0 && st && Array.isArray(st.journals)) {
         const refId = `JRN-VAR-${Date.now()}`;
@@ -5907,68 +6498,50 @@
   };
 
   // ==========================================================================
-  // 13. HOOK CHECKOUT KASIR & DOM WATCHER + BOOTSTRAP
+  // 13. HOOK CHECKOUT KASIR, DOM WATCHER & BOOTSTRAP
   // ==========================================================================
   function hookCorePosFunctions() {
     if (!document._fnbSidebarGuardAttached) {
-      document.addEventListener("click", (ev) => {
-        const navBtn = ev.target.closest("#sidebar-nav button, #sidebar-nav a");
-        if (!navBtn) return;
-        const btnId = navBtn.id || "";
-        const isCustomAddonBtn =
-          btnId === "nav-btn-fnb_tables" ||
-          btnId === "nav-btn-fnb_kds" ||
-          btnId === "nav-btn-crm_members" ||
-          btnId === "nav-btn-fnb_vouchers" ||
-          btnId === "nav-btn-fnb_stock_opname" ||
-          btnId === "nav-btn-fnb_attendance" ||
-          btnId === "nav-btn-fnb_shift" ||
-          btnId === "nav-btn-fnb_analytics";
+      document.addEventListener(
+        "click",
+        (ev) => {
+          const navBtn = ev.target.closest("#sidebar-nav button, #sidebar-nav a");
+          if (!navBtn) return;
+          const btnId = navBtn.id || "";
+          const isCustomAddonBtn = CUSTOM_TAB_IDS.some((id) => btnId === `nav-btn-${id}`);
 
-        if (!isCustomAddonBtn) {
-          fnbState.isAddonViewActive = false;
-          window.currentTab = "pos";
-          try {
-            if (typeof currentTab !== "undefined") currentTab = "pos";
-          } catch (e) {}
-          document
-            .querySelectorAll(
-              "#nav-btn-fnb_tables, #nav-btn-fnb_kds, #nav-btn-crm_members, #nav-btn-fnb_vouchers, #nav-btn-fnb_stock_opname, #nav-btn-fnb_attendance, #nav-btn-fnb_shift, #nav-btn-fnb_analytics"
-            )
-            .forEach((b) => {
-              b.classList.remove("bg-cyanbrand-500", "text-navy-950", "font-black");
+          if (!isCustomAddonBtn) {
+            fnbState.isAddonViewActive = false;
+            window.currentTab = "pos";
+            try {
+              if (typeof currentTab !== "undefined") currentTab = "pos";
+            } catch (e) {}
+            CUSTOM_TAB_IDS.forEach((id) => {
+              document
+                .getElementById(`nav-btn-${id}`)
+                ?.classList.remove("bg-cyanbrand-500", "text-navy-950", "font-black");
             });
-        }
-      }, true);
+          }
+        },
+        true
+      );
       document._fnbSidebarGuardAttached = true;
     }
 
     if (typeof window.switchModule === "function" && !window.switchModule._fnbTabSyncHooked) {
       const origSwitchModule = window.switchModule;
       window.switchModule = function (moduleName) {
-        const customIds = [
-          "fnb_tables",
-          "fnb_kds",
-          "crm_members",
-          "fnb_vouchers",
-          "fnb_stock_opname",
-          "fnb_attendance",
-          "fnb_shift",
-          "fnb_analytics"
-        ];
-        if (moduleName && !customIds.includes(moduleName)) {
+        if (moduleName && !CUSTOM_TAB_IDS.includes(moduleName)) {
           fnbState.isAddonViewActive = false;
           window.currentTab = moduleName;
           try {
             if (typeof currentTab !== "undefined") currentTab = moduleName;
           } catch (e) {}
-          document
-            .querySelectorAll(
-              "#nav-btn-fnb_tables, #nav-btn-fnb_kds, #nav-btn-crm_members, #nav-btn-fnb_vouchers, #nav-btn-fnb_stock_opname, #nav-btn-fnb_attendance, #nav-btn-fnb_shift, #nav-btn-fnb_analytics"
-            )
-            .forEach((b) => {
-              b.classList.remove("bg-cyanbrand-500", "text-navy-950", "font-black");
-            });
+          CUSTOM_TAB_IDS.forEach((id) => {
+            document
+              .getElementById(`nav-btn-${id}`)
+              ?.classList.remove("bg-cyanbrand-500", "text-navy-950", "font-black");
+          });
         }
         return origSwitchModule.apply(this, arguments);
       };
@@ -5994,11 +6567,14 @@
           const loyaltyResult = processMemberLoyaltyOnCheckout(newTx);
           postFnbAccountingJournal(newTx);
 
-          // Auto-deduct BOM untuk transaksi kasir langsung (bukan dari Open Bill yg sudah terpotong saat simpan meja)
-          if (!paidBillId && !hasSplitCtx) {
-            deductBomIngredientsForItems(newTx.items || [], `Kasir ${newTx.invoice || ""}`);
+          // Auto-deduct BOM hanya untuk item yang belum pernah dipotong sebelumnya
+          const itemsNeedingBom = hasSplitCtx
+            ? []
+            : (newTx.items || []).filter((it) => !it.bomDeducted);
+          if (itemsNeedingBom.length > 0) {
+            deductBomIngredientsForItems(itemsNeedingBom, `Kasir ${newTx.invoice || ""}`);
           }
-          // Sinkron stok produk terbaru ke artur_products untuk QR menu
+
           if (Date.now() - fnbState.lastCatalogSyncAt > 5000) {
             syncProductsCatalogToCloud();
           }
@@ -6022,9 +6598,7 @@
                 counterTickets.forEach((tkt) => fnbState.kdsOrders.unshift(tkt));
                 saveFnbLocalCache();
                 const sb = getSupaClient();
-                if (sb) {
-                  sb.from("artur_kds_orders").upsert(counterTickets, { onConflict: "id" }).then(() => {}).catch(() => {});
-                }
+                if (sb) safePromise(sb.from("artur_kds_orders").upsert(counterTickets, { onConflict: "id" }));
                 playFnbNotificationBell("ORDER");
                 if (typeof showToast === "function") {
                   showToast(`${fnbOnlyItems.length} item F&B otomatis dikirim ke KDS Barista/Dapur!`, "info");
@@ -6052,7 +6626,6 @@
 
         Promise.resolve(res).finally(() => {
           if (handlePostCheckout()) return;
-          // Retry hingga ~3 detik bila core checkout menyimpan transaksi secara async
           let tries = 0;
           const retryTimer = setInterval(() => {
             tries += 1;
@@ -6096,7 +6669,6 @@
       checkFnbTenantChangeAndResync();
       pullFnbFromCloud();
       updateSidebarBadges();
-      // Sinkronisasi ringan katalog produk tiap ~60 detik agar HP tamu QR selalu up-to-date
       if (fnbState.pollTickCount % 15 === 0) {
         syncProductsCatalogToCloud();
       }
@@ -6106,6 +6678,13 @@
   function initArturFnbModule() {
     if (fnbState.initialized) return;
     fnbState.initialized = true;
+
+    // Jika URL berisi ?qr_table=..., langsung tampilkan antarmuka Self-Order HP Tamu
+    if (new URLSearchParams(window.location.search).get("qr_table")) {
+      launchCustomerQrOrderScreen();
+      return;
+    }
+
     try {
       console.info(`[ARTUR POS F&B Addons] Loaded v${ARTUR_FNB_VERSION} (${ARTUR_FNB_BUILD_DATE})`);
     } catch (e) {}
