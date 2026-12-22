@@ -1,18 +1,24 @@
 /* ============================================================================
 - ARTUR POS — F&B, KDS, QR SELF-ORDER, CRM LOYALTY, VOUCHER, OPNAME, ABSENSI
-- File: pos-fnb-addons.js (Lengkap Utuh — Tinggal Timpa / Replace)
+- File: pos-fnb-addons.js (Version 22.12.2026.3.01)
 - Termasuk:
-  1. Fix Race Condition Status Denah Meja (KOSONG <-> TERISI <-> MENUNGGU_BILL)
-  2. Split Bill (Bayar sebagian item & qty di Kasir)
-  3. Move Table (Pindah meja + update Open Bill & KDS)
-  4. Join Table (Gabung 2 meja / open bill menjadi 1 bill)
-  5. Editor Modifier Menu (Topping / Level / Extra +harga)
-  6. Kelola / Void Item Open Bill (Opsi batal vs sudah dimasak -> Jurnal Waste)
-  7. Jurnal Akuntansi Hybrid (Ritel vs F&B, Stock Opname, Void/Waste)
+  1. Fix Race Condition Status Denah Meja (KOSONG <-> TERISI <-> BOOKED <-> MENUNGGU_BILL)
+  2. Split Bill, Move Table, Join Table & Void/Waste Item (Jurnal 5205)
+  3. Editor Modifier Menu & Resep Bahan Baku (BOM) + Auto-Deduct & Low Stock Alert
+  4. Sinkronisasi Katalog Menu ke Supabase (artur_products) untuk QR Self-Order
+  5. Buka / Tutup Shift Kasir (Cash Drawer, Kas Masuk/Keluar, Z-Report)
+  6. Pre-Bill (Bill Sementara), Checker Dapur & Diskon Per Item / Persentase
+  7. Voucher Lanjutan (Min. Belanja, Diskon % + Maks. Potongan, Kuota Pakai)
+  8. Reservasi Meja (Status BOOKED + Check-In & Link WhatsApp)
+  9. Analitik Jam Ramai (Peak Hour), Menu Paling Menguntungkan & Laporan Waste
 - ============================================================================ */
 
 (function () {
   "use strict";
+
+  const ARTUR_FNB_VERSION = "22.12.2026.3.01";
+  const ARTUR_FNB_BUILD_DATE = "2026-12-22";
+  window.ARTUR_FNB_VERSION = ARTUR_FNB_VERSION;
 
   const FNB_CACHE_PREFIX = "ARTUR_FNB_CACHE_V2_";
   const DEFAULT_SUPA_URL = "https://hzhvldpfzivjkkffzayl.supabase.co";
@@ -31,6 +37,7 @@
     activeBillIdForPos: null,
     splitPartialContext: null,
     recentlyPaidBillIds: new Map(), // billId -> timestamp (anti race-condition polling)
+    recentlyClearedTableNumbers: new Map(), // table_number -> timestamp (anti meja kembali TERISI saat polling)
     selectedTableId: null,
     selectedMemberId: null,
     redeemPointsUsed: 0,
@@ -43,7 +50,14 @@
     alertedCallTableIds: new Set(),
     alertedQrOrderIds: new Set(),
     activeBannerAlert: null,
-    verifiedLicenseMeta: null
+    verifiedLicenseMeta: null,
+    processedBomBillIds: new Set(),
+    activeAnalyticsPeriod: "MONTH",
+    activePreBillId: null,
+    pollTickCount: 0,
+    catalogSyncInFlight: false,
+    catalogSyncDirty: false,
+    lastCatalogSyncAt: 0
   };
 
   // ==========================================================================
@@ -167,6 +181,14 @@
         renderStaffAttendanceView();
         return;
       }
+      if (tab === "fnb_shift") {
+        renderCashShiftView();
+        return;
+      }
+      if (tab === "fnb_analytics") {
+        renderAnalyticsAndWasteView();
+        return;
+      }
       if (typeof renderCurrentModule === "function") {
         renderCurrentModule();
       }
@@ -219,10 +241,13 @@
     fnbState.activeBillIdForPos = null;
     fnbState.splitPartialContext = null;
     fnbState.recentlyPaidBillIds.clear();
+    fnbState.recentlyClearedTableNumbers.clear();
     fnbState.selectedTableId = null;
     fnbState.verifiedLicenseMeta = null;
     fnbState.alertedCallTableIds.clear();
     fnbState.alertedQrOrderIds.clear();
+    fnbState.processedBomBillIds.clear();
+    fnbState.activePreBillId = null;
 
     if (fnbState.realtimeChannel) {
       const sb = getSupaClient();
@@ -243,6 +268,7 @@
     pullFnbFromCloud(newTenant).then(() => {
       seedDefaultTablesIfEmpty();
       updateSidebarBadges();
+      syncProductsCatalogToCloud();
       rerenderPosScreen();
     });
   }
@@ -574,7 +600,9 @@
       { code: "4109", name: "Potongan & Diskon Penjualan", type: "REVENUE", normalBalance: "DEBIT" },
       { code: "5101", name: "Harga Pokok Penjualan (HPP) - Ritel", type: "EXPENSE", normalBalance: "DEBIT" },
       { code: "5102", name: "Harga Pokok Penjualan (HPP) - F&B", type: "EXPENSE", normalBalance: "DEBIT" },
-      { code: "5205", name: "Beban Food Waste, Spoilage & Void Dapur", type: "EXPENSE", normalBalance: "DEBIT" }
+      { code: "5205", name: "Beban Food Waste, Spoilage & Void Dapur", type: "EXPENSE", normalBalance: "DEBIT" },
+      { code: "5209", name: "Beban Operasional Kas Kecil / Shift", type: "EXPENSE", normalBalance: "DEBIT" },
+      { code: "7101", name: "Pendapatan / Beban Selisih Kas", type: "EXPENSE", normalBalance: "DEBIT" }
     ];
 
     let added = false;
@@ -609,7 +637,11 @@
     const grandTotal = Number(tx.total || tx.grandTotal || 0);
     const taxAmount = Number(tx.tax || tx.taxAmount || 0);
     const serviceAmount = Number(tx.service || tx.serviceAmount || 0);
-    const discountAmount = Number(tx.discount || tx.discountAmount || 0);
+    const negativeLineDiscount = (tx.items || []).reduce((s, it) => {
+      const p = Number(it.price || 0);
+      return p < 0 ? s + Math.abs(p) * Number(it.qty || 1) : s;
+    }, 0);
+    const discountAmount = Number(tx.discount || tx.discountAmount || 0) + negativeLineDiscount;
     const netSales = Math.max(0, grandTotal - taxAmount - serviceAmount);
 
     let retailGrossSales = 0;
@@ -683,50 +715,50 @@
       const modeTag =
         retailCreditRev > 0 && fnbCreditRev > 0 ? "Hybrid Ritel+F&B" : fnbCreditRev > 0 ? "Divisi F&B" : "Divisi Ritel";
       st.journals.unshift({
-        id: journalRef,
-        ref: journalRef,
-        txId: tx.id,
-        date: tx.date || new Date().toISOString(),
-        description: `Penjualan ${tx.invoice || tx.id} (${tx.customerName || "Tamu"}) - ${modeTag}`,
-        entries: entries
-      });
-      persistCoreStateToCloud();
-    }
-  }
-
-  function postStockOpnameAdjustmentJournal({ product, diffQty, division }) {
+  function postVoidWasteJournal({ item, tableNumber, reason }) {
     const st = getCoreAppState();
-    if (!st || !Array.isArray(st.journals) || !diffQty || diffQty === 0) return;
+    if (!st || !item) return;
+    if (!Array.isArray(st.journals)) st.journals = [];
+    if (!Array.isArray(st.wasteLogs)) st.wasteLogs = [];
 
-    const unitCost = Number(product.cost || 0);
-    const amount = Math.abs(diffQty) * unitCost;
-    if (amount <= 0) return;
+    const prod = (st.products || []).find((p) => String(p.id) === String(item.productId || item.id));
+    const unitCost = Number(item.cost || prod?.cost || 0);
+    const qty = Math.max(1, Number(item.qty || 1));
+    const amount = unitCost * qty;
+    const isFnb = resolveProductDivision(item) === "FNB";
+    const nowIso = new Date().toISOString();
+    const refId = `JRN-WST-${Date.now()}-${Math.floor(Math.random() * 900 + 100)}`;
 
-    const isFnb = String(division || resolveProductDivision(product)).toUpperCase() === "FNB";
-    const invCode = isFnb ? "1302" : "1301";
-    const invName = isFnb ? "Persediaan Bahan Baku & Kemasan (F&B)" : "Persediaan Barang Dagang (Ritel)";
-    const expCode = isFnb ? "5205" : "5101";
-    const expName = isFnb ? "Beban Food Waste, Spoilage & Void Dapur" : "Harga Pokok Penjualan (HPP) - Ritel";
-
-    const entries =
-      diffQty < 0
-        ? [
-            { accountCode: expCode, accountName: expName, debit: amount, credit: 0 },
-            { accountCode: invCode, accountName: invName, debit: 0, credit: amount }
-          ]
-        : [
-            { accountCode: invCode, accountName: invName, debit: amount, credit: 0 },
-            { accountCode: expCode, accountName: expName, debit: 0, credit: amount }
-          ];
-
-    const refId = `JRN-OPN-${Date.now()}`;
-    st.journals.unshift({
-      id: refId,
+    const wasteEntry = {
+      id: `WST-${Date.now()}-${Math.floor(Math.random() * 900 + 100)}`,
       ref: refId,
-      date: new Date().toISOString(),
-      description: `Penyesuaian Stock Opname: ${product.name} (${diffQty > 0 ? "+" : ""}${diffQty})`,
-      entries
-    });
+      date: nowIso,
+      itemName: item.name || "Item",
+      productId: item.productId || item.id || "",
+      qty,
+      unitCost,
+      totalCost: amount,
+      division: isFnb ? "FNB" : "RETAIL",
+      tableNumber: tableNumber || "-",
+      reason: reason || "Void Dapur (Sudah Dimasak)"
+    };
+    st.wasteLogs.unshift(wasteEntry);
+    syncWasteLogToCloud(wasteEntry);
+
+    if (amount > 0) {
+      const invCode = isFnb ? "1302" : "1301";
+      const invName = isFnb ? "Persediaan Bahan Baku & Kemasan (F&B)" : "Persediaan Barang Dagang (Ritel)";
+      st.journals.unshift({
+        id: refId,
+        ref: refId,
+        date: nowIso,
+        description: `Void / Food Waste Dapur: ${item.name} x${qty} (Meja ${tableNumber || "-"})`,
+        entries: [
+          { accountCode: "5205", accountName: "Beban Food Waste, Spoilage & Void Dapur", debit: amount, credit: 0 },
+          { accountCode: invCode, accountName: invName, debit: 0, credit: amount }
+        ]
+      });
+    }
     persistCoreStateToCloud();
   }
 
@@ -890,13 +922,21 @@
 
       if (Array.isArray(tblRes.data) && tblRes.data.length > 0) {
         const mergedTables = [];
+        const nowMsTbl = Date.now();
         tblRes.data.forEach((cloudTbl) => {
           const normalizedTbl = { ...cloudTbl, tenant_id: rawTenant };
+          const tblNumKey = String(normalizedTbl.table_number || "").trim().toUpperCase();
+          const clearedAt = tblNumKey ? fnbState.recentlyClearedTableNumbers.get(tblNumKey) : null;
+          if (clearedAt && nowMsTbl - clearedAt < 15000) {
+            normalizedTbl.status = "KOSONG";
+            normalizedTbl.active_bill_id = null;
+            normalizedTbl.merged_into_table_id = null;
+          }
+
           const localMatch = fnbState.tables.find(
             (t) =>
               t.id === cloudTbl.id ||
-              String(t.table_number || "").trim().toUpperCase() ===
-                String(cloudTbl.table_number || "").trim().toUpperCase()
+              String(t.table_number || "").trim().toUpperCase() === tblNumKey
           );
 
           if (
@@ -954,9 +994,32 @@
               String(t.table_number || "").trim().toUpperCase() ===
                 String(normalizedBill.table_number || "").trim().toUpperCase()
           );
-          if (matchedTbl && matchedTbl.status === "KOSONG") {
+          if (matchedTbl && (matchedTbl.status === "KOSONG" || matchedTbl.status === "BOOKED")) {
             matchedTbl.status = "TERISI";
             matchedTbl.active_bill_id = normalizedBill.id;
+            matchedTbl.reservation_json = null;
+          }
+
+          // Auto-deduct BOM untuk pesanan QR Self-Order baru yang belum dipotong bahannya
+          if (
+            normalizedBill.source === "QR_SELF_ORDER" &&
+            normalizedBill.bom_deducted === false &&
+            !fnbState.processedBomBillIds.has(normalizedBill.id)
+          ) {
+            fnbState.processedBomBillIds.add(normalizedBill.id);
+            const bomRes = deductBomIngredientsForItems(
+              normalizedBill.items_json || [],
+              `QR Meja ${normalizedBill.table_number}`
+            );
+            normalizedBill.bom_deducted = true;
+            if (bomRes.deductedCount > 0) {
+              syncProductsCatalogToCloud();
+            }
+            sb.from("artur_open_bills")
+              .update({ bom_deducted: true })
+              .eq("id", normalizedBill.id)
+              .then(() => {})
+              .catch(() => {});
           }
         });
 
@@ -969,8 +1032,21 @@
         fnbState.openBills = [...Array.from(cloudOpenMap.values()), ...recentLocalOnly];
 
         const activeBillIds = new Set(fnbState.openBills.filter((b) => b.status === "OPEN").map((b) => b.id));
+        const activeBillTableNums = new Set(
+          fnbState.openBills
+            .filter((b) => b.status === "OPEN")
+            .map((b) => String(b.table_number || "").trim().toUpperCase())
+            .filter(Boolean)
+        );
         fnbState.tables.forEach((t) => {
-          if (t.status !== "KOSONG" && t.active_bill_id && !activeBillIds.has(t.active_bill_id)) {
+          const tNum = String(t.table_number || "").trim().toUpperCase();
+          const hasActiveBillById = t.active_bill_id && activeBillIds.has(t.active_bill_id);
+          const hasActiveBillByNum = tNum && activeBillTableNums.has(tNum);
+          if (t.status === "TERISI" && !hasActiveBillById && !hasActiveBillByNum) {
+            t.status = "KOSONG";
+            t.active_bill_id = null;
+            t.merged_into_table_id = null;
+          } else if (t.status !== "KOSONG" && t.status !== "BOOKED" && t.active_bill_id && !hasActiveBillById) {
             t.status = "KOSONG";
             t.active_bill_id = null;
             t.merged_into_table_id = null;
@@ -1076,6 +1152,10 @@
     if (!Array.isArray(st.comboBundles)) st.comboBundles = [];
     if (!Array.isArray(st.attendanceLogs)) st.attendanceLogs = [];
     if (!Array.isArray(st.stockOpnameLogs)) st.stockOpnameLogs = [];
+    if (!Array.isArray(st.cashShifts)) st.cashShifts = [];
+    if (!Array.isArray(st.rawMaterials)) st.rawMaterials = [];
+    if (!Array.isArray(st.wasteLogs)) st.wasteLogs = [];
+    if (!Array.isArray(st.reservations)) st.reservations = [];
     if (!st.loyaltyConfig) {
       st.loyaltyConfig = {
         earnRupiahPerPoint: 10000,
@@ -1083,6 +1163,408 @@
         minRedeemPoints: 10
       };
     }
+    // Normalisasi skema voucher lama agar kompatibel dengan Voucher Lanjutan
+    st.vouchers.forEach((v) => {
+      if (!v.discountType) v.discountType = "FIXED";
+      if (v.discountValue === undefined) v.discountValue = Number(v.discountAmount || 0);
+      if (v.maxDiscount === undefined) v.maxDiscount = 0;
+      if (v.minPurchase === undefined) v.minPurchase = 0;
+      if (v.quota === undefined) v.quota = 1;
+      if (v.usedCount === undefined) v.usedCount = v.used ? Number(v.quota || 1) : 0;
+    });
+  }
+
+  // ==========================================================================
+  // 5A. SINKRONISASI KATALOG PRODUK -> SUPABASE (artur_products) UNTUK QR
+  // ==========================================================================
+  async function syncProductsCatalogToCloud(explicitProducts) {
+    const sb = getSupaClient();
+    const st = getCoreAppState();
+    const cleanTenant = getFnbTenantId();
+    if (!sb || !st || !cleanTenant || cleanTenant === "DEFAULT_TENANT") {
+      return { ok: false, reason: "Koneksi Supabase atau lisensi belum siap." };
+    }
+    if (fnbState.catalogSyncInFlight) {
+      fnbState.catalogSyncDirty = true;
+      return { ok: false, reason: "Sinkronisasi sedang berjalan." };
+    }
+
+    const list = Array.isArray(explicitProducts) ? explicitProducts : st.products || [];
+    if (!list.length) return { ok: true, count: 0 };
+
+    fnbState.catalogSyncInFlight = true;
+    const nowIso = new Date().toISOString();
+
+    try {
+      const payload = list.map((p) => ({
+        id: `${cleanTenant}-${String(p.id)}`,
+        tenant_id: cleanTenant,
+        product_id: String(p.id),
+        name: String(p.name || "Menu"),
+        category: String(p.category || "Umum"),
+        price: Number(p.price || 0),
+        cost: Number(p.cost || 0),
+        stock: Number(p.stock || 0),
+        sku: String(p.sku || ""),
+        barcode: String(p.barcode || ""),
+        image_url: String(p.imageUrl || ""),
+        description: String(p.description || ""),
+        item_division: resolveProductDivision(p),
+        kds_station: String(p.kdsStation || "KITCHEN").toUpperCase(),
+        is_best_seller: Boolean(p.isBestSeller),
+        modifiers_json: Array.isArray(p.modifiers) ? p.modifiers : [],
+        bom_json: Array.isArray(p.bom) ? p.bom : [],
+        is_active: p.isActive !== false,
+        updated_at: nowIso
+      }));
+
+      // Upsert per batch 100 item agar aman di ukuran payload HTTP
+      for (let i = 0; i < payload.length; i += 100) {
+        const chunk = payload.slice(i, i + 100);
+        const { error } = await sb.from("artur_products").upsert(chunk, { onConflict: "id" });
+        if (error) {
+          throw error;
+        }
+      }
+
+      fnbState.lastCatalogSyncAt = Date.now();
+      return { ok: true, count: payload.length };
+    } catch (e) {
+      return { ok: false, reason: e?.message || "Tabel artur_products belum dibuat di Supabase." };
+    } finally {
+      fnbState.catalogSyncInFlight = false;
+      if (fnbState.catalogSyncDirty) {
+        fnbState.catalogSyncDirty = false;
+        setTimeout(() => syncProductsCatalogToCloud(), 800);
+      }
+    }
+  }
+
+  async function syncCashShiftToCloud(shiftObj) {
+    const sb = getSupaClient();
+    const cleanTenant = getFnbTenantId();
+    if (!sb || !shiftObj || !cleanTenant || cleanTenant === "DEFAULT_TENANT") return;
+    try {
+      await sb.from("artur_cash_shifts").upsert(
+        {
+          id: shiftObj.id,
+          tenant_id: cleanTenant,
+          cashier_name: shiftObj.cashierName || "Kasir",
+          status: shiftObj.status || "OPEN",
+          opening_cash: Number(shiftObj.openingCash || 0),
+          expected_cash: Number(shiftObj.expectedCash || 0),
+          actual_cash: shiftObj.actualCash !== null && shiftObj.actualCash !== undefined ? Number(shiftObj.actualCash) : null,
+          variance: Number(shiftObj.variance || 0),
+          movements_json: Array.isArray(shiftObj.movements) ? shiftObj.movements : [],
+          notes: shiftObj.notes || "",
+          opened_at: shiftObj.openedAt,
+          closed_at: shiftObj.closedAt || null,
+          updated_at: new Date().toISOString()
+        },
+        { onConflict: "id" }
+      );
+    } catch (e) {}
+  }
+
+  async function syncRawMaterialsToCloud(materialsList) {
+    const sb = getSupaClient();
+    const cleanTenant = getFnbTenantId();
+    if (!sb || !Array.isArray(materialsList) || !materialsList.length || !cleanTenant || cleanTenant === "DEFAULT_TENANT") return;
+    try {
+      const payload = materialsList.map((m) => ({
+        id: `${cleanTenant}-${String(m.id)}`,
+        tenant_id: cleanTenant,
+        material_id: String(m.id),
+        name: String(m.name || "Bahan"),
+        unit: String(m.unit || "gram"),
+        stock: Number(m.stock || 0),
+        min_stock: Number(m.minStock || 0),
+        cost_per_unit: Number(m.costPerUnit || 0),
+        updated_at: new Date().toISOString()
+      }));
+      await sb.from("artur_raw_materials").upsert(payload, { onConflict: "id" });
+    } catch (e) {}
+  }
+
+  async function syncWasteLogToCloud(wasteEntry) {
+    const sb = getSupaClient();
+    const cleanTenant = getFnbTenantId();
+    if (!sb || !wasteEntry || !cleanTenant || cleanTenant === "DEFAULT_TENANT") return;
+    try {
+      await sb.from("artur_waste_logs").upsert(
+        {
+          id: wasteEntry.id,
+          tenant_id: cleanTenant,
+          ref_code: wasteEntry.ref || "",
+          item_name: wasteEntry.itemName || "",
+          product_id: String(wasteEntry.productId || ""),
+          qty: Number(wasteEntry.qty || 1),
+          unit_cost: Number(wasteEntry.unitCost || 0),
+          total_cost: Number(wasteEntry.totalCost || 0),
+          division: wasteEntry.division || "FNB",
+          table_number: String(wasteEntry.tableNumber || "-"),
+          reason: wasteEntry.reason || "",
+          created_at: wasteEntry.date || new Date().toISOString()
+        },
+        { onConflict: "id" }
+      );
+    } catch (e) {}
+  }
+
+  // ==========================================================================
+  // 5B. ENGINE AUTO-DEDUCT BAHAN BAKU (RESEP BOM) & LOW STOCK ALERT
+  // ==========================================================================
+  function getLowStockMaterials() {
+    const st = getCoreAppState();
+    const rawMats = Array.isArray(st?.rawMaterials) ? st.rawMaterials : [];
+    return rawMats.filter((m) => Number(m.minStock || 0) > 0 && Number(m.stock || 0) <= Number(m.minStock || 0));
+  }
+
+  function findRawMaterialByRef(st, refIdOrName) {
+    if (!st) return null;
+    const rawList = Array.isArray(st.rawMaterials) ? st.rawMaterials : [];
+    const target = String(refIdOrName || "").trim();
+    if (!target) return null;
+    return (
+      rawList.find((m) => String(m.id) === target) ||
+      rawList.find((m) => String(m.name || "").trim().toLowerCase() === target.toLowerCase()) ||
+      null
+    );
+  }
+
+  function deductBomIngredientsForItems(items, sourceLabel = "POS") {
+    const st = getCoreAppState();
+    if (!st || !Array.isArray(items) || !items.length) return { deductedCount: 0, lowStockItems: [] };
+    if (!Array.isArray(st.rawMaterials)) st.rawMaterials = [];
+    const products = st.products || [];
+    const touchedMaterials = [];
+    let deductedCount = 0;
+
+    items.forEach((it) => {
+      if (!it || it.bomDeducted || Number(it.price || 0) < 0 || it.isBillDiscountLine || it.isVoucherLine) return;
+      const prod = products.find((p) => String(p.id) === String(it.productId || it.id));
+      const bomList = Array.isArray(it.bom) && it.bom.length ? it.bom : Array.isArray(prod?.bom) ? prod.bom : [];
+      if (!bomList.length) return;
+
+      const orderQty = Math.max(1, Number(it.qty || 1));
+      bomList.forEach((line) => {
+        const perUnitQty = Number(line.qty ?? line.amount ?? 0);
+        if (perUnitQty <= 0) return;
+        const totalDeduct = perUnitQty * orderQty;
+        const mat = findRawMaterialByRef(st, line.materialId || line.ingredientId || line.id || line.name);
+        if (mat) {
+          mat.stock = Math.max(0, Math.round((Number(mat.stock || 0) - totalDeduct) * 1000) / 1000);
+          touchedMaterials.push(mat);
+          deductedCount += 1;
+        } else {
+          // Fallback bila resep merujuk ke item lain di st.products
+          const refProd = products.find((p) => String(p.id) === String(line.materialId || line.productId || line.id));
+          if (refProd) {
+            refProd.stock = Math.max(0, Math.round((Number(refProd.stock || 0) - totalDeduct) * 1000) / 1000);
+            deductedCount += 1;
+          }
+        }
+      });
+    });
+
+    const lowStockItems = getLowStockMaterials();
+    if (deductedCount > 0) {
+      persistCoreStateToCloud();
+      if (touchedMaterials.length > 0) {
+        const uniqueMats = Array.from(new Map(touchedMaterials.map((m) => [m.id, m])).values());
+        syncRawMaterialsToCloud(uniqueMats);
+      }
+      if (lowStockItems.length > 0) {
+        const names = lowStockItems
+          .slice(0, 3)
+          .map((m) => `${m.name} (${m.stock} ${m.unit || ""})`)
+          .join(", ");
+        if (typeof showToast === "function") {
+          showToast(`⚠️ Stok Menipis (${sourceLabel}): ${names}`, "warning");
+        }
+        showLowStockFloatingBanner(lowStockItems);
+      }
+    }
+
+    return { deductedCount, lowStockItems };
+  }
+
+  function restoreBomIngredientsForItem(item) {
+    const st = getCoreAppState();
+    if (!st || !item || !item.bomDeducted) return;
+    const products = st.products || [];
+    const prod = products.find((p) => String(p.id) === String(item.productId || item.id));
+    const bomList = Array.isArray(item.bom) && item.bom.length ? item.bom : Array.isArray(prod?.bom) ? prod.bom : [];
+    if (!bomList.length) return;
+
+    const orderQty = Math.max(1, Number(item.qty || 1));
+    const touched = [];
+    bomList.forEach((line) => {
+      const perUnitQty = Number(line.qty ?? line.amount ?? 0);
+      if (perUnitQty <= 0) return;
+      const mat = findRawMaterialByRef(st, line.materialId || line.ingredientId || line.id || line.name);
+      if (mat) {
+        mat.stock = Math.round((Number(mat.stock || 0) + perUnitQty * orderQty) * 1000) / 1000;
+        touched.push(mat);
+      }
+    });
+    if (touched.length > 0) {
+      persistCoreStateToCloud();
+      syncRawMaterialsToCloud(touched);
+    }
+  }
+
+  function showLowStockFloatingBanner(lowStockItems) {
+    if (!lowStockItems || !lowStockItems.length) return;
+    let banner = document.getElementById("fnb-low-stock-banner");
+    if (!banner) {
+      banner = document.createElement("div");
+      banner.id = "fnb-low-stock-banner";
+      banner.className = "fixed bottom-4 right-4 z-[9990] w-[92%] max-w-sm shadow-2xl";
+      document.body.appendChild(banner);
+    }
+    banner.innerHTML = `
+      <div class="rounded-2xl p-3.5 border-2 border-rose-500/80 bg-rose-950/95 text-white backdrop-blur-md space-y-2 text-xs">
+        <div class="flex items-center justify-between gap-2">
+          <div class="font-black text-rose-300">⚠️ ${lowStockItems.length} Bahan Baku Menipis!</div>
+          <button type="button" onclick="document.getElementById('fnb-low-stock-banner')?.remove()" class="px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-bold cursor-pointer">✕</button>
+        </div>
+        <div class="text-[11px] text-slate-200 line-clamp-2">
+          ${lowStockItems
+            .slice(0, 3)
+            .map((m) => `${escapeHtml(m.name)} (sisa ${m.stock} ${escapeHtml(m.unit || "")})`)
+            .join(" • ")}
+        </div>
+        <div class="flex justify-end gap-2">
+          <button type="button" onclick="document.getElementById('fnb-low-stock-banner')?.remove(); window.fnbActions.showLowStockAlertsModal();" class="px-3 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-black text-[11px] cursor-pointer">
+            Lihat Daftar
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  // ==========================================================================
+  // 5C. HELPER VOUCHER LANJUTAN, PRE-BILL & SHIFT KASIR
+  // ==========================================================================
+  function getVoucherQuota(v) {
+    const q = Number(v?.quota ?? 1);
+    return q > 0 ? q : 1;
+  }
+
+  function getVoucherUsedCount(v) {
+    if (v?.usedCount !== undefined && v?.usedCount !== null) return Math.max(0, Number(v.usedCount));
+    return v?.used ? getVoucherQuota(v) : 0;
+  }
+
+  function isVoucherExhausted(v) {
+    return getVoucherUsedCount(v) >= getVoucherQuota(v);
+  }
+
+  function computeVoucherDiscount(v, subtotal) {
+    const gross = Math.max(0, Number(subtotal || 0));
+    if (!v || gross <= 0) return 0;
+    const type = String(v.discountType || "FIXED").toUpperCase();
+    const val = Math.max(0, Number(v.discountValue ?? v.discountAmount ?? 0));
+    if (type === "PERCENT") {
+      let disc = Math.round((gross * Math.min(100, val)) / 100);
+      const cap = Number(v.maxDiscount || 0);
+      if (cap > 0) disc = Math.min(disc, cap);
+      return Math.min(gross, disc);
+    }
+    return Math.min(gross, val);
+  }
+
+  function computeBillTotals(bill, options = {}) {
+    const items = Array.isArray(bill?.items_json) ? bill.items_json : [];
+    let grossItems = 0;
+    let totalItemDiscount = 0;
+
+    const lineDetails = items.map((it) => {
+      const qty = Math.max(1, Number(it.qty || 1));
+      const unitPrice = Number(it.price || 0);
+      const gross = Math.max(0, unitPrice) * qty;
+      const dType = String(it.discountType || "NONE").toUpperCase();
+      const dVal = Math.max(0, Number(it.discountValue || 0));
+      let dRp = 0;
+      if (dType === "PERCENT") dRp = Math.round((gross * Math.min(100, dVal)) / 100);
+      else if (dType === "FIXED") dRp = Math.min(gross, dVal);
+      const net = Math.max(0, gross - dRp);
+      grossItems += gross;
+      totalItemDiscount += dRp;
+      return { item: it, qty, unitPrice, gross, discountType: dType, discountValue: dVal, discountRp: dRp, net };
+    });
+
+    const subtotalAfterItemDisc = Math.max(0, grossItems - totalItemDiscount);
+    const bType = String(options.discountType ?? bill?.discount_type ?? "NONE").toUpperCase();
+    const bVal = Math.max(0, Number(options.discountValue ?? bill?.discount_value ?? 0));
+    let billDiscountRp = 0;
+    if (bType === "PERCENT") billDiscountRp = Math.round((subtotalAfterItemDisc * Math.min(100, bVal)) / 100);
+    else if (bType === "FIXED") billDiscountRp = Math.min(subtotalAfterItemDisc, bVal);
+
+    const netSales = Math.max(0, subtotalAfterItemDisc - billDiscountRp);
+    const taxPct = Math.max(0, Number(options.taxPct ?? bill?.tax_pct ?? 0));
+    const servicePct = Math.max(0, Number(options.servicePct ?? bill?.service_pct ?? 0));
+    const serviceRp = Math.round((netSales * servicePct) / 100);
+    const taxRp = Math.round(((netSales + serviceRp) * taxPct) / 100);
+    const grandTotal = netSales + serviceRp + taxRp;
+
+    return {
+      lineDetails,
+      grossItems,
+      totalItemDiscount,
+      billDiscountType: bType,
+      billDiscountValue: bVal,
+      billDiscountRp,
+      subtotalAfterItemDisc,
+      netSales,
+      servicePct,
+      serviceRp,
+      taxPct,
+      taxRp,
+      grandTotal
+    };
+  }
+
+  function getActiveCashShift() {
+    const st = getCoreAppState();
+    return (st?.cashShifts || []).find((s) => s.status === "OPEN") || null;
+  }
+
+  function computeShiftStats(shift) {
+    const st = getCoreAppState();
+    if (!shift) {
+      return { cashSales: 0, nonCashSales: 0, totalTxCount: 0, cashIn: 0, cashOut: 0, expectedCash: 0 };
+    }
+    const openMs = new Date(shift.openedAt || 0).getTime();
+    const closeMs = shift.closedAt ? new Date(shift.closedAt).getTime() : Date.now() + 86400000;
+
+    let cashSales = 0;
+    let nonCashSales = 0;
+    let totalTxCount = 0;
+
+    (st?.transactions || []).forEach((tx) => {
+      const tMs = new Date(tx.date || 0).getTime();
+      if (tMs >= openMs && tMs <= closeMs) {
+        totalTxCount += 1;
+        const method = String(tx.paymentMethod || "CASH").toUpperCase();
+        const amt = Number(tx.total || tx.grandTotal || 0);
+        if (method.includes("TUNAI") || method === "CASH") cashSales += amt;
+        else nonCashSales += amt;
+      }
+    });
+
+    let cashIn = 0;
+    let cashOut = 0;
+    (shift.movements || []).forEach((mv) => {
+      const amt = Math.max(0, Number(mv.amount || 0));
+      if (mv.type === "KAS_MASUK") cashIn += amt;
+      else if (mv.type === "KAS_KELUAR") cashOut += amt;
+    });
+
+    const expectedCash = Math.round(Number(shift.openingCash || 0) + cashSales + cashIn - cashOut);
+    return { cashSales, nonCashSales, totalTxCount, cashIn, cashOut, expectedCash };
+  }
   }
 
   function processMemberLoyaltyOnCheckout(tx) {
@@ -1159,6 +1641,9 @@
     const now = new Date().toISOString();
 
     fnbState.recentlyPaidBillIds.set(billId, Date.now());
+    if (targetTableNum) {
+      fnbState.recentlyClearedTableNumbers.set(targetTableNum, Date.now());
+    }
     if (bill) {
       bill.status = "PAID";
       bill.has_unread_qr_order = false;
@@ -1166,6 +1651,7 @@
     }
 
     // Pastikan meja langsung KOSONG baik dicocokkan lewat active_bill_id maupun table_number
+    const clearedTableIds = [];
     fnbState.tables.forEach((t) => {
       const matchById = t.active_bill_id && t.active_bill_id === billId;
       const matchByNum = targetTableNum && String(t.table_number || "").trim().toUpperCase() === targetTableNum;
@@ -1174,6 +1660,7 @@
         t.active_bill_id = null;
         t.merged_into_table_id = null;
         t.updated_at = now;
+        clearedTableIds.push(t.id);
       }
     });
 
@@ -1207,7 +1694,13 @@
         } else if (bill) {
           await sb.from("artur_open_bills").upsert({ ...bill, tenant_id: cleanTenant }, { onConflict: "id" });
         }
-        if (fnbState.tables.length > 0) {
+        if (clearedTableIds.length > 0) {
+          await sb
+            .from("artur_tables")
+            .update({ status: "KOSONG", active_bill_id: null, merged_into_table_id: null, updated_at: now })
+            .eq("tenant_id", cleanTenant)
+            .in("id", clearedTableIds);
+        } else if (fnbState.tables.length > 0) {
           const tablesPayload = fnbState.tables.map((t) => ({ ...t, tenant_id: cleanTenant }));
           await sb.from("artur_tables").upsert(tablesPayload, { onConflict: "id" });
         }
@@ -1261,7 +1754,9 @@
       { id: "crm_members", icon: "👑", label: "CRM Loyalty & Poin", badgeId: "badge-crm-members" },
       { id: "fnb_vouchers", icon: "🎟️", label: "Voucher & Combo Menu", badgeId: "badge-fnb-vouchers" },
       { id: "fnb_stock_opname", icon: "📦", label: "Stock Opname Cepat HP", badgeId: "badge-fnb-opname" },
-      { id: "fnb_attendance", icon: "📸", label: "Absensi Selfie Kasir", badgeId: "badge-fnb-attendance" }
+      { id: "fnb_attendance", icon: "📸", label: "Absensi Selfie Kasir", badgeId: "badge-fnb-attendance" },
+      { id: "fnb_shift", icon: "💵", label: "Shift & Kas Laci", badgeId: "badge-fnb-shift" },
+      { id: "fnb_analytics", icon: "📊", label: "Analitik & Waste", badgeId: "badge-fnb-analytics" }
     ];
 
     const firstChild = nav.children[1] || nav.firstChild;
@@ -1285,6 +1780,14 @@
         nav.appendChild(btn);
       }
     });
+
+    if (!document.getElementById("artur-fnb-version-badge")) {
+      const ver = document.createElement("div");
+      ver.id = "artur-fnb-version-badge";
+      ver.className = "mt-3 px-3 py-1.5 rounded-lg bg-slate-800/60 border border-slate-700/60 text-[10px] font-mono text-slate-400 text-center";
+      ver.textContent = `ARTUR POS v${ARTUR_FNB_VERSION}`;
+      nav.appendChild(ver);
+    }
 
     updateSidebarBadges();
   }
@@ -1310,6 +1813,8 @@
     else if (tabId === "fnb_vouchers") renderVouchersAndBundlesView();
     else if (tabId === "fnb_stock_opname") renderQuickStockOpnameView();
     else if (tabId === "fnb_attendance") renderStaffAttendanceView();
+    else if (tabId === "fnb_shift") renderCashShiftView();
+    else if (tabId === "fnb_analytics") renderAnalyticsAndWasteView();
   }
 
   function updateSidebarBadges() {
@@ -1317,7 +1822,37 @@
     const activeBills = fnbState.openBills.filter((b) => b.status === "OPEN").length;
     const activeKds = fnbState.kdsOrders.filter((k) => k.status !== "SELESAI").length;
     const membersCount = (st?.members || []).length;
-    const voucherCount = (st?.vouchers || []).filter((v) => !v.used).length + (st?.comboBundles || []).length;
+    const voucherCount =
+      (st?.vouchers || []).filter((v) => !isVoucherExhausted(v) && !isPromoExpired(v.validUntil)).length +
+      (st?.comboBundles || []).filter((b) => !isPromoExpired(b.validUntil)).length;
+    const opnameCount = (st?.stockOpnameLogs || []).length;
+    const attCount = (st?.attendanceLogs || []).length;
+    const shiftOpen = Boolean(getActiveCashShift());
+    const lowStockCount = getLowStockMaterials().length;
+    const wasteCount = (st?.wasteLogs || []).length;
+
+    const setB = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = String(val);
+    };
+    setB("badge-fnb-tables", activeBills);
+    setB("badge-fnb-kds", activeKds);
+    setB("badge-crm-members", membersCount);
+    setB("badge-fnb-vouchers", voucherCount);
+    setB("badge-fnb-opname", lowStockCount > 0 ? `!${lowStockCount}` : opnameCount);
+    setB("badge-fnb-attendance", attCount);
+    setB("badge-fnb-shift", shiftOpen ? "OPEN" : "OFF");
+    setB("badge-fnb-analytics", wasteCount);
+  }
+
+  function updateSidebarBadges() {
+    const st = getCoreAppState();
+    const activeBills = fnbState.openBills.filter((b) => b.status === "OPEN").length;
+    const activeKds = fnbState.kdsOrders.filter((k) => k.status !== "SELESAI").length;
+    const membersCount = (st?.members || []).length;
+    const voucherCount =
+      (st?.vouchers || []).filter((v) => !v.used && !isPromoExpired(v.validUntil)).length +
+      (st?.comboBundles || []).filter((b) => !isPromoExpired(b.validUntil)).length;
     const opnameCount = (st?.stockOpnameLogs || []).length;
     const attCount = (st?.attendanceLogs || []).length;
 
@@ -1472,6 +2007,9 @@
             <p class="text-xs text-slate-400">Kelola meja dine-in, Split Bill, Pindah Meja, Gabung Meja, Void/Waste, atau cetak QR menu meja.</p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
+            <button type="button" onclick="window.fnbActions.syncProductsCatalogNow()" class="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-extrabold shadow cursor-pointer">
+              ☁️ Sinkron Katalog QR
+            </button>
             <button type="button" onclick="window.fnbActions.openAddTableModal()" class="px-3.5 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 text-xs font-extrabold shadow cursor-pointer">
               + Tambah Meja
             </button>
@@ -1500,12 +2038,18 @@
             .map((tbl) => {
               const bill = openBills.find((b) => b.id === tbl.active_bill_id || b.table_number === tbl.table_number);
               const isCalling = tbl.status === "MENUNGGU_BILL";
-              const isOccupied = Boolean(bill) || tbl.status !== "KOSONG";
+              const isBooked = tbl.status === "BOOKED" && !bill;
+              const isOccupied = Boolean(bill) || (tbl.status !== "KOSONG" && !isBooked);
+              const resv = tbl.reservation_json || null;
               const cardBorder = isCalling
                 ? "border-rose-500 bg-rose-500/10 animate-pulse"
                 : isOccupied
                 ? "border-amber-500/60 bg-amber-500/5"
+                : isBooked
+                ? "border-indigo-500/70 bg-indigo-500/5"
                 : "border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70";
+              const waPhone = resv?.phone ? String(resv.phone).replace(/[^0-9]/g, "") : "";
+              const waLink = waPhone ? `https://wa.me/${waPhone.startsWith("0") ? "62" + waPhone.slice(1) : waPhone}` : "";
 
               return `
                 <div class="rounded-2xl border-2 ${cardBorder} p-4 flex flex-col justify-between gap-3 shadow-xs">
@@ -1517,9 +2061,11 @@
                           ? "bg-rose-500 text-white"
                           : isOccupied
                           ? "bg-amber-500 text-navy-950"
+                          : isBooked
+                          ? "bg-indigo-500 text-white"
                           : "bg-emerald-500/20 text-emerald-500"
                       }">
-                        ${isCalling ? "🔔 PANGGIL / BILL" : isOccupied ? "TERISI" : "KOSONG"}
+                        ${isCalling ? "🔔 PANGGIL / BILL" : isOccupied ? "TERISI" : isBooked ? "📅 BOOKED" : "KOSONG"}
                       </span>
                     </div>
                     <div class="text-[11px] text-slate-400 mt-0.5">${escapeHtml(tbl.area_name || "Indoor AC")} • Kapasitas ${
@@ -1533,7 +2079,16 @@
                           <span>${escapeHtml(bill.customer_name || "Tamu")}</span>
                           <span>${(bill.items_json || []).reduce((s, x) => s + Number(x.qty || 1), 0)} item</span>
                         </div>
-                        <div class="text-sm font-black text-amber-500">${formatRupiah(bill.grand_total || bill.subtotal)}</div>
+                        <div class="text-sm font-black text-amber-500">${formatRupiah(computeBillTotals(bill).grandTotal)}</div>
+                      </div>
+                    `
+                        : isBooked && resv
+                        ? `
+                      <div class="mt-3 p-2.5 rounded-xl bg-indigo-500/10 border border-indigo-500/30 text-xs space-y-1">
+                        <div class="font-extrabold text-indigo-400">📅 ${escapeHtml(resv.guestName || "Reservasi")} (${Number(resv.pax || 2)} tamu)</div>
+                        <div class="text-[11px] font-mono text-slate-300">Jam: <b>${escapeHtml(resv.time || "-")}</b></div>
+                        ${resv.note ? `<div class="text-[10px] text-slate-400 italic">${escapeHtml(resv.note)}</div>` : ""}
+                        ${waLink ? `<a href="${waLink}" target="_blank" rel="noopener" class="inline-block mt-1 text-[10px] font-black text-emerald-400 hover:underline">📲 Chat WA: ${escapeHtml(resv.phone)}</a>` : ""}
                       </div>
                     `
                         : `<div class="mt-3 py-4 text-center text-[11px] text-slate-400 italic">Meja siap menerima tamu</div>`
@@ -1544,11 +2099,16 @@
                     ${
                       bill
                         ? `<button type="button" onclick="window.fnbActions.loadBillToPosCheckout('${bill.id}')" class="col-span-2 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer">💳 Bayar / Tambah Order</button>
+                           <button type="button" onclick="window.fnbActions.openPreBillModal('${bill.id}')" class="col-span-2 py-1.5 rounded-xl bg-teal-500/20 text-teal-600 dark:text-teal-300 hover:bg-teal-500/30 cursor-pointer">🧾 Pre-Bill, Diskon &amp; Checker</button>
                            <button type="button" onclick="window.fnbActions.openSplitBillModal('${bill.id}')" class="py-1.5 rounded-xl bg-purple-500/20 text-purple-600 dark:text-purple-300 hover:bg-purple-500/30 cursor-pointer">✂️ Split</button>
                            <button type="button" onclick="window.fnbActions.openMoveTableModal('${tbl.id}')" class="py-1.5 rounded-xl bg-sky-500/20 text-sky-600 dark:text-sky-300 hover:bg-sky-500/30 cursor-pointer">⇄ Pindah</button>
                            <button type="button" onclick="window.fnbActions.openJoinTableModal('${tbl.id}')" class="py-1.5 rounded-xl bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/30 cursor-pointer">🔗 Gabung</button>
                            <button type="button" onclick="window.fnbActions.openManageBillItemsModal('${bill.id}')" class="py-1.5 rounded-xl bg-amber-500/20 text-amber-600 dark:text-amber-300 hover:bg-amber-500/30 cursor-pointer">🗑️ Void Item</button>`
-                        : `<button type="button" onclick="window.fnbActions.openNewBillForTable('${tbl.id}')" class="col-span-2 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 cursor-pointer">+ Buka Bill Meja</button>`
+                        : isBooked
+                        ? `<button type="button" onclick="window.fnbActions.checkInReservation('${tbl.id}')" class="col-span-2 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer">✓ Check-In / Buka Bill</button>
+                           <button type="button" onclick="window.fnbActions.cancelReservation('${tbl.id}')" class="col-span-2 py-1.5 rounded-xl bg-rose-500/15 text-rose-500 hover:bg-rose-500/25 cursor-pointer">✕ Batal Reservasi</button>`
+                        : `<button type="button" onclick="window.fnbActions.openNewBillForTable('${tbl.id}')" class="col-span-2 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 cursor-pointer">+ Buka Bill Meja</button>
+                           <button type="button" onclick="window.fnbActions.openReservationModal('${tbl.id}')" class="col-span-2 py-1.5 rounded-xl bg-indigo-500/15 text-indigo-500 dark:text-indigo-300 hover:bg-indigo-500/25 cursor-pointer">📅 Reservasi / Booking</button>`
                     }
                     <button type="button" onclick="window.fnbActions.openTableQrModal('${tbl.table_number}')" class="py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 cursor-pointer">
                       📱 QR Menu
@@ -1769,6 +2329,24 @@
   // ==========================================================================
   // 10B. HALAMAN VOUCHER & BUNDLING PAKET (COMBO MENU)
   // ==========================================================================
+  function isPromoExpired(validUntil) {
+    if (!validUntil) return false;
+    const raw = String(validUntil).trim();
+    if (!raw) return false;
+    const endMs = raw.length <= 10 ? new Date(raw + "T23:59:59").getTime() : new Date(raw).getTime();
+    if (isNaN(endMs)) return false;
+    return endMs < Date.now();
+  }
+
+  function formatPromoDate(validUntil) {
+    if (!validUntil) return "Tanpa batas waktu";
+    const raw = String(validUntil).trim();
+    if (!raw) return "Tanpa batas waktu";
+    const d = new Date(raw.length <= 10 ? raw + "T00:00:00" : raw);
+    if (isNaN(d.getTime())) return raw;
+    return d.toLocaleDateString("id-ID", { day: "2-digit", month: "short", year: "numeric" });
+  }
+
   function renderVouchersAndBundlesView() {
     const container = document.getElementById("module-container");
     if (!container) return;
@@ -1781,33 +2359,58 @@
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="text-xl font-black tracking-tight">🎟️ Voucher Diskon &amp; Bundling Paket (Combo Menu)</h2>
-            <p class="text-xs text-slate-400">Buat kode voucher sekali pakai dan paket hemat (misal: Kopi + Croissant Rp 45.000).</p>
+            <p class="text-xs text-slate-400">Buat, edit, dan atur masa aktif kode voucher maupun paket hemat (misal: Kopi + Croissant Rp 45.000).</p>
           </div>
           <div class="flex flex-wrap gap-2">
-            <button type="button" onclick="window.fnbActions.openAddVoucherModal()" class="px-3.5 py-2 rounded-xl bg-emerald-600 text-white font-extrabold cursor-pointer">+ Buat Voucher</button>
+            <button type="button" onclick="window.fnbActions.openAddVoucherModal()" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold cursor-pointer">+ Buat Voucher</button>
             <button type="button" onclick="window.fnbActions.openAddBundleModal()" class="px-3.5 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">+ Buat Paket Combo</button>
           </div>
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
-            <h3 class="text-sm font-black">Kode Voucher Sekali Pakai</h3>
+            <h3 class="text-sm font-black">Kode Voucher &amp; Promo (Min. Belanja &amp; Kuota)</h3>
             <div class="space-y-2">
               ${
                 vouchers.length === 0
                   ? `<div class="p-6 text-center text-slate-400">Belum ada voucher.</div>`
                   : vouchers
-                      .map(
-                        (v) => `
+                      .map((v) => {
+                        const quota = getVoucherQuota(v);
+                        const usedCnt = getVoucherUsedCount(v);
+                        const exhausted = usedCnt >= quota;
+                        const expired = !exhausted && isPromoExpired(v.validUntil);
+                        const statusLabel = exhausted ? "KUOTA HABIS" : expired ? "KADALUARSA" : "AKTIF";
+                        const statusClass = exhausted
+                          ? "bg-slate-500/20 text-slate-400"
+                          : expired
+                          ? "bg-rose-500/20 text-rose-500"
+                          : "bg-emerald-500/20 text-emerald-500";
+                        const discText =
+                          String(v.discountType || "FIXED").toUpperCase() === "PERCENT"
+                            ? `${Number(v.discountValue || 0)}%${Number(v.maxDiscount || 0) > 0 ? ` (Maks ${formatRupiah(v.maxDiscount)})` : ""}`
+                            : formatRupiah(v.discountValue ?? v.discountAmount);
+                        return `
                   <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 flex items-center justify-between gap-2">
-                    <div>
-                      <div class="font-mono font-black text-emerald-500">${escapeHtml(v.code)}</div>
-                      <div class="text-[11px] text-slate-400">Potongan ${formatRupiah(v.discountAmount)} • ${v.used ? "Sudah Dipakai" : "Tersedia"}</div>
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2 flex-wrap">
+                        <span class="font-mono font-black text-emerald-500">${escapeHtml(v.code)}</span>
+                        <span class="px-2 py-0.5 rounded-full text-[10px] font-black ${statusClass}">${statusLabel}</span>
+                      </div>
+                      <div class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        Potongan <b>${escapeHtml(discText)}</b> • Min. Belanja: <b>${formatRupiah(v.minPurchase || 0)}</b>
+                      </div>
+                      <div class="text-[10px] text-slate-400 mt-0.5">
+                        Kuota: <b>${usedCnt}/${quota}</b> dipakai • Berlaku s/d: <b>${escapeHtml(formatPromoDate(v.validUntil))}</b>
+                      </div>
                     </div>
-                    <span class="px-2 py-0.5 rounded-full text-[10px] font-black ${v.used ? "bg-slate-500/20 text-slate-400" : "bg-emerald-500/20 text-emerald-500"}">${v.used ? "TERPAKAI" : "AKTIF"}</span>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      <button type="button" onclick="window.fnbActions.openEditVoucherModal('${escapeHtml(v.id)}')" class="px-2.5 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 dark:hover:bg-slate-600 font-bold cursor-pointer">✏️ Edit</button>
+                      <button type="button" onclick="window.fnbActions.confirmDeleteVoucher('${escapeHtml(v.id)}')" class="px-2 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-500 font-bold cursor-pointer">🗑️</button>
+                    </div>
                   </div>
-                `
-                      )
+                `;
+                      })
                       .join("")
               }
             </div>
@@ -1820,20 +2423,33 @@
                 bundles.length === 0
                   ? `<div class="p-6 text-center text-slate-400">Belum ada paket combo.</div>`
                   : bundles
-                      .map(
-                        (b) => `
-                  <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 flex items-center justify-between gap-2">
-                    <div>
-                      <div class="font-extrabold">${escapeHtml(b.name)}</div>
-                      <div class="text-[11px] text-slate-400">${escapeHtml(b.itemsDesc || "")}</div>
+                      .map((b) => {
+                        const expired = isPromoExpired(b.validUntil);
+                        const statusLabel = expired ? "KADALUARSA" : "AKTIF";
+                        const statusClass = expired
+                          ? "bg-rose-500/20 text-rose-500"
+                          : "bg-emerald-500/20 text-emerald-500";
+                        return `
+                  <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 flex items-center justify-between gap-3">
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2 flex-wrap">
+                        <span class="font-extrabold truncate">${escapeHtml(b.name)}</span>
+                        <span class="px-2 py-0.5 rounded-full text-[10px] font-black ${statusClass}">${statusLabel}</span>
+                      </div>
+                      <div class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">${escapeHtml(b.itemsDesc || "-")}</div>
+                      <div class="text-[10px] text-slate-400 mt-0.5">Masa aktif s/d: <b>${escapeHtml(formatPromoDate(b.validUntil))}</b></div>
                     </div>
-                    <div class="text-right">
+                    <div class="text-right shrink-0 space-y-1.5">
                       <div class="font-black text-amber-500">${formatRupiah(b.price)}</div>
-                      <button type="button" onclick="window.fnbActions.addBundleToPosCart('${escapeHtml(b.id)}')" class="mt-1 px-2.5 py-1 rounded-lg bg-navy-900 text-cyanbrand-400 font-bold cursor-pointer">+ Masuk Kasir</button>
+                      <div class="flex items-center justify-end gap-1">
+                        <button type="button" onclick="window.fnbActions.openEditBundleModal('${escapeHtml(b.id)}')" class="px-2 py-1 rounded-lg bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 dark:hover:bg-slate-600 font-bold cursor-pointer">✏️</button>
+                        <button type="button" onclick="window.fnbActions.confirmDeleteBundle('${escapeHtml(b.id)}')" class="px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-500 font-bold cursor-pointer">🗑️</button>
+                        <button type="button" onclick="window.fnbActions.addBundleToPosCart('${escapeHtml(b.id)}')" class="px-2.5 py-1 rounded-lg ${expired ? "bg-slate-400/30 text-slate-400 cursor-not-allowed" : "bg-navy-900 text-cyanbrand-400 cursor-pointer"} font-bold">+ Kasir</button>
+                      </div>
                     </div>
                   </div>
-                `
-                      )
+                `;
+                      })
                       .join("")
               }
             </div>
@@ -1852,32 +2468,58 @@
     const st = getCoreAppState();
     const products = st?.products || [];
     const logs = st?.stockOpnameLogs || [];
+    const firstProd = products[0] || null;
 
     container.innerHTML = `
       <div class="space-y-5 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="text-xl font-black tracking-tight">📦 Stock Opname Cepat via HP / Scanner</h2>
-            <p class="text-xs text-slate-400">Sesuaikan stok fisik secara cepat. Selisih otomatis memposting jurnal penyesuaian persediaan.</p>
+            <p class="text-xs text-slate-400">Scan barcode (kamera HP / scanner Bluetooth/USB) agar produk &amp; stok sistem otomatis tampil, lalu isi stok fisik.</p>
           </div>
         </div>
 
         <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+          <div class="flex flex-wrap items-center gap-2">
+            <input id="opname-barcode-input" type="text" placeholder="🔍 Scan / ketik Barcode atau SKU lalu tekan Enter..." onkeydown="if(event.key==='Enter'){event.preventDefault();window.fnbActions.scanOpnameBarcode();}" class="flex-1 min-w-[220px] px-3 py-2.5 rounded-xl border-2 border-cyan-500/40 bg-white dark:bg-slate-950 font-mono text-xs focus:outline-none focus:border-cyan-500" />
+            <button type="button" onclick="window.fnbActions.scanOpnameBarcode()" class="px-3.5 py-2.5 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">
+              Cari Barcode
+            </button>
+            <button type="button" onclick="window.fnbActions.openOpnameCameraScanner()" class="px-3.5 py-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-extrabold cursor-pointer">
+              📷 Scan Kamera HP
+            </button>
+          </div>
+
+          <div id="opname-selected-info" class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+            ${
+              firstProd
+                ? `<div>
+                    <div class="font-black text-sm">${escapeHtml(firstProd.name)}</div>
+                    <div class="text-[11px] text-slate-400 font-mono">Barcode/SKU: ${escapeHtml(firstProd.barcode || firstProd.sku || firstProd.id)}</div>
+                  </div>
+                  <div class="text-right">
+                    <div class="text-[10px] text-slate-400 uppercase font-bold">Stok Sistem</div>
+                    <div class="text-lg font-black text-cyan-500">${Number(firstProd.stock || 0)}</div>
+                  </div>`
+                : `<div class="text-slate-400">Belum ada produk.</div>`
+            }
+          </div>
+
           <div class="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
             <div class="md:col-span-2">
-              <label class="block font-bold mb-1">Pilih Produk / Scan Barcode</label>
-              <select id="opname-prod-id" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
+              <label class="block font-bold mb-1">Atau Pilih Produk Manual</label>
+              <select id="opname-prod-id" onchange="window.fnbActions.onOpnameProductChange()" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
                 ${products
                   .map(
                     (p) =>
-                      `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (Stok Sistem: ${Number(p.stock || 0)})</option>`
+                      `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} [${escapeHtml(p.barcode || p.sku || "-")}] (Stok: ${Number(p.stock || 0)})</option>`
                   )
                   .join("")}
               </select>
             </div>
             <div>
-              <label class="block font-bold mb-1">Stok Fisik Aktual</label>
-              <input id="opname-actual-qty" type="number" placeholder="0" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              <label class="block font-bold mb-1">Stok Fisik Aktual <span id="opname-diff-preview" class="ml-1 font-mono text-[10px]"></span></label>
+              <input id="opname-actual-qty" type="number" placeholder="Isi jumlah fisik..." oninput="window.fnbActions.previewOpnameDiff()" onkeydown="if(event.key==='Enter'){event.preventDefault();window.fnbActions.submitQuickStockOpname();}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
             </div>
             <button type="button" onclick="window.fnbActions.submitQuickStockOpname()" class="py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black cursor-pointer">
               Simpan Selisih
@@ -1917,54 +2559,199 @@
             </tbody>
           </table>
         </div>
+
+        <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-black">🥛 Bahan Baku (Resep BOM) &amp; Peringatan Stok Menipis</h3>
+              <p class="text-[11px] text-slate-400">Otomatis terpotong saat menu F&amp;B terjual via Kasir POS maupun QR Self-Order.</p>
+            </div>
+            <div class="flex gap-2">
+              <button type="button" onclick="window.fnbActions.showLowStockAlertsModal()" class="px-3 py-1.5 rounded-xl bg-rose-500/15 text-rose-500 font-extrabold cursor-pointer">
+                ⚠️ Stok Menipis (${getLowStockMaterials().length})
+              </button>
+              <button type="button" onclick="window.fnbActions.openAddRawMaterialModal()" class="px-3 py-1.5 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">
+                + Tambah Bahan Baku
+              </button>
+            </div>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="bg-slate-100 dark:bg-slate-800/80 text-[11px] uppercase font-black">
+                <tr>
+                  <th class="p-2.5">Nama Bahan</th>
+                  <th class="p-2.5 text-right">Stok Saat Ini</th>
+                  <th class="p-2.5 text-right">Batas Min.</th>
+                  <th class="p-2.5 text-right">HPP / Unit</th>
+                  <th class="p-2.5 text-right">Status</th>
+                  <th class="p-2.5 text-right">Aksi</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                ${
+                  (st?.rawMaterials || []).length === 0
+                    ? `<tr><td colspan="6" class="p-6 text-center text-slate-400">Belum ada bahan baku. Klik "+ Tambah Bahan Baku" (contoh: Biji Kopi, Susu UHT, Cup 16oz).</td></tr>`
+                    : (st?.rawMaterials || [])
+                        .map((m) => {
+                          const isLow = Number(m.minStock || 0) > 0 && Number(m.stock || 0) <= Number(m.minStock || 0);
+                          return `
+                    <tr>
+                      <td class="p-2.5 font-extrabold">${escapeHtml(m.name)}</td>
+                      <td class="p-2.5 text-right font-mono font-bold ${isLow ? "text-rose-500" : ""}">${Number(m.stock || 0)} ${escapeHtml(m.unit || "")}</td>
+                      <td class="p-2.5 text-right font-mono text-slate-400">${Number(m.minStock || 0)} ${escapeHtml(m.unit || "")}</td>
+                      <td class="p-2.5 text-right font-mono">${formatRupiah(m.costPerUnit || 0)}</td>
+                      <td class="p-2.5 text-right">
+                        <span class="px-2 py-0.5 rounded-full text-[10px] font-black ${isLow ? "bg-rose-500/20 text-rose-500" : "bg-emerald-500/20 text-emerald-500"}">${isLow ? "MENIPIS" : "AMAN"}</span>
+                      </td>
+                      <td class="p-2.5 text-right space-x-1">
+                        <button type="button" onclick="window.fnbActions.openEditRawMaterialModal('${escapeHtml(m.id)}')" class="px-2 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 font-bold cursor-pointer">✏️</button>
+                        <button type="button" onclick="window.fnbActions.confirmDeleteRawMaterial('${escapeHtml(m.id)}')" class="px-2 py-1 rounded-lg bg-rose-500/15 text-rose-500 font-bold cursor-pointer">🗑️</button>
+                      </td>
+                    </tr>
+                  `;
+                        })
+                        .join("")
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
       </div>
     `;
   }
 
   // ==========================================================================
-  // 10D. HALAMAN ABSENSI KARYAWAN (CLOCK-IN / CLOCK-OUT) DENGAN SELFIE
+  // 10D. HALAMAN BUKA / TUTUP SHIFT KASIR (CASH DRAWER & Z-REPORT)
   // ==========================================================================
-  function renderStaffAttendanceView() {
+  function renderCashShiftView() {
     const container = document.getElementById("module-container");
     if (!container) return;
     const st = getCoreAppState();
-    const logs = st?.attendanceLogs || [];
+    const activeShift = getActiveCashShift();
+    const stats = computeShiftStats(activeShift);
+    const closedShifts = (st?.cashShifts || []).filter((s) => s.status === "CLOSED");
 
     container.innerHTML = `
       <div class="space-y-5 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 class="text-xl font-black tracking-tight">📸 Absensi Karyawan (Clock-In / Clock-Out Selfie)</h2>
-            <p class="text-xs text-slate-400">Rekam kehadiran kasir dengan foto selfie sebelum buka shift, lengkap dengan rekap jam kerja.</p>
+            <h2 class="text-xl font-black tracking-tight">💵 Buka / Tutup Shift Kasir (Cash Drawer)</h2>
+            <p class="text-xs text-slate-400">Kelola modal awal laci, kas masuk/keluar operasional, dan rekonsiliasi selisih uang tunai saat tutup shift.</p>
           </div>
           <div class="flex flex-wrap gap-2">
-            <button type="button" onclick="window.fnbActions.openAttendanceSelfieModal('CLOCK_IN')" class="px-4 py-2 rounded-xl bg-emerald-600 text-white font-extrabold cursor-pointer">🟢 Clock-In Selfie</button>
-            <button type="button" onclick="window.fnbActions.openAttendanceSelfieModal('CLOCK_OUT')" class="px-4 py-2 rounded-xl bg-rose-600 text-white font-extrabold cursor-pointer">🔴 Clock-Out Selfie</button>
+            ${
+              activeShift
+                ? `<button type="button" onclick="window.fnbActions.openCashMovementModal('KAS_MASUK')" class="px-3.5 py-2 rounded-xl bg-emerald-600 text-white font-extrabold cursor-pointer">+ Kas Masuk</button>
+                   <button type="button" onclick="window.fnbActions.openCashMovementModal('KAS_KELUAR')" class="px-3.5 py-2 rounded-xl bg-amber-500 text-navy-950 font-extrabold cursor-pointer">- Kas Keluar</button>
+                   <button type="button" onclick="window.fnbActions.printShiftReport('${escapeHtml(activeShift.id)}')" class="px-3.5 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 font-extrabold cursor-pointer">🖨️ Cetak Ringkasan</button>
+                   <button type="button" onclick="window.fnbActions.openCloseCashShiftModal()" class="px-3.5 py-2 rounded-xl bg-rose-600 text-white font-extrabold cursor-pointer">🔴 Tutup Shift</button>`
+                : `<button type="button" onclick="window.fnbActions.openCashShiftModal()" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black shadow cursor-pointer">🟢 Buka Shift Kasir Baru</button>`
+            }
           </div>
         </div>
 
+        ${
+          activeShift
+            ? `
+          <div class="rounded-2xl border-2 border-emerald-500/50 bg-emerald-500/5 p-4 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2.5">
+              <div>
+                <span class="px-2.5 py-0.5 rounded-full bg-emerald-500 text-white text-[10px] font-black">SHIFT AKTIF</span>
+                <span class="ml-2 font-black text-sm">Kasir: ${escapeHtml(activeShift.cashierName)}</span>
+              </div>
+              <div class="text-[11px] font-mono text-slate-400">Mulai: ${new Date(activeShift.openedAt).toLocaleString("id-ID")} • ${stats.totalTxCount} transaksi</div>
+            </div>
+
+            <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+              <div class="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div class="text-[10px] text-slate-400 font-bold">Modal Awal</div>
+                <div class="text-sm font-black mt-0.5">${formatRupiah(activeShift.openingCash)}</div>
+              </div>
+              <div class="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div class="text-[10px] text-slate-400 font-bold">Penjualan Tunai</div>
+                <div class="text-sm font-black text-emerald-500 mt-0.5">${formatRupiah(stats.cashSales)}</div>
+              </div>
+              <div class="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div class="text-[10px] text-slate-400 font-bold">Kas Masuk (+)</div>
+                <div class="text-sm font-black text-cyan-500 mt-0.5">${formatRupiah(stats.cashIn)}</div>
+              </div>
+              <div class="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div class="text-[10px] text-slate-400 font-bold">Kas Keluar (-)</div>
+                <div class="text-sm font-black text-rose-500 mt-0.5">${formatRupiah(stats.cashOut)}</div>
+              </div>
+              <div class="p-3 rounded-xl bg-navy-900 text-cyanbrand-400 border border-cyan-500/40">
+                <div class="text-[10px] text-cyan-300/80 font-bold">Saldo Laci (Expected)</div>
+                <div class="text-sm font-black mt-0.5">${formatRupiah(stats.expectedCash)}</div>
+              </div>
+              <div class="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div class="text-[10px] text-slate-400 font-bold">Non-Tunai (QRIS/EDC)</div>
+                <div class="text-sm font-black text-amber-500 mt-0.5">${formatRupiah(stats.nonCashSales)}</div>
+              </div>
+            </div>
+
+            <div class="space-y-2">
+              <div class="font-black text-xs">Riwayat Kas Masuk / Kas Keluar Shift Ini</div>
+              ${
+                (activeShift.movements || []).length === 0
+                  ? `<div class="p-4 rounded-xl bg-white/60 dark:bg-slate-900/60 text-center text-slate-400">Belum ada kas masuk/keluar operasional pada shift ini.</div>`
+                  : `<div class="space-y-1.5">
+                      ${activeShift.movements
+                        .map(
+                          (mv) => `
+                        <div class="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                          <div>
+                            <span class="px-2 py-0.5 rounded-full text-[10px] font-black ${mv.type === "KAS_MASUK" ? "bg-emerald-500/20 text-emerald-500" : "bg-rose-500/20 text-rose-500"}">${mv.type === "KAS_MASUK" ? "MASUK" : "KELUAR"}</span>
+                            <span class="ml-2 font-bold">${escapeHtml(mv.note || "-")}</span>
+                            <div class="text-[10px] text-slate-400 font-mono mt-0.5">${new Date(mv.date).toLocaleString("id-ID")}</div>
+                          </div>
+                          <div class="font-black font-mono ${mv.type === "KAS_MASUK" ? "text-emerald-500" : "text-rose-500"}">${mv.type === "KAS_MASUK" ? "+" : "-"}${formatRupiah(mv.amount)}</div>
+                        </div>
+                      `
+                        )
+                        .join("")}
+                    </div>`
+              }
+            </div>
+          </div>
+        `
+            : `<div class="p-10 rounded-2xl border-2 border-dashed border-slate-300 dark:border-slate-700 text-center space-y-2">
+                <div class="text-3xl">💰</div>
+                <div class="font-black text-sm">Belum Ada Shift Kasir yang Dibuka</div>
+                <p class="text-slate-400">Klik <b>Buka Shift Kasir Baru</b> untuk mencatat modal awal laci sebelum mulai transaksi.</p>
+              </div>`
+        }
+
         <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+          <div class="p-3.5 font-black border-b border-slate-200 dark:border-slate-800">Riwayat Tutup Shift (Z-Report)</div>
           <table class="w-full text-left text-xs">
             <thead class="bg-slate-100 dark:bg-slate-800/80 text-[11px] uppercase font-black">
               <tr>
-                <th class="p-3">Foto</th>
-                <th class="p-3">Nama Karyawan</th>
-                <th class="p-3">Tipe</th>
-                <th class="p-3">Waktu</th>
+                <th class="p-3">Kasir</th>
+                <th class="p-3">Waktu Shift</th>
+                <th class="p-3 text-right">Modal Awal</th>
+                <th class="p-3 text-right">Expected</th>
+                <th class="p-3 text-right">Kas Fisik</th>
+                <th class="p-3 text-right">Selisih</th>
+                <th class="p-3 text-right">Aksi</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
               ${
-                logs.length === 0
-                  ? `<tr><td colspan="4" class="p-8 text-center text-slate-400">Belum ada data absensi karyawan.</td></tr>`
-                  : logs
+                closedShifts.length === 0
+                  ? `<tr><td colspan="7" class="p-6 text-center text-slate-400">Belum ada riwayat shift yang ditutup.</td></tr>`
+                  : closedShifts
                       .map(
-                        (a) => `
+                        (s) => `
                   <tr>
-                    <td class="p-3">${a.photoData ? `<img src="${a.photoData}" class="w-10 h-10 rounded-lg object-cover" />` : "📷"}</td>
-                    <td class="p-3 font-extrabold">${escapeHtml(a.staffName)}</td>
-                    <td class="p-3"><span class="px-2 py-0.5 rounded-full text-[10px] font-black ${a.type === "CLOCK_IN" ? "bg-emerald-500/20 text-emerald-500" : "bg-rose-500/20 text-rose-500"}">${a.type}</span></td>
-                    <td class="p-3 font-mono">${new Date(a.timestamp).toLocaleString("id-ID")}</td>
+                    <td class="p-3 font-extrabold">${escapeHtml(s.cashierName)}</td>
+                    <td class="p-3 font-mono text-[11px]">${new Date(s.openedAt).toLocaleString("id-ID")} → ${new Date(s.closedAt).toLocaleTimeString("id-ID")}</td>
+                    <td class="p-3 text-right font-mono">${formatRupiah(s.openingCash)}</td>
+                    <td class="p-3 text-right font-mono">${formatRupiah(s.expectedCash)}</td>
+                    <td class="p-3 text-right font-mono font-bold">${formatRupiah(s.actualCash)}</td>
+                    <td class="p-3 text-right font-mono font-black ${Number(s.variance) < 0 ? "text-rose-500" : Number(s.variance) > 0 ? "text-emerald-500" : "text-slate-400"}">${Number(s.variance) > 0 ? "+" : ""}${formatRupiah(s.variance)}</td>
+                    <td class="p-3 text-right">
+                      <button type="button" onclick="window.fnbActions.printShiftReport('${escapeHtml(s.id)}')" class="px-2.5 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 font-bold cursor-pointer">🖨️ Z-Report</button>
+                    </td>
                   </tr>
                 `
                       )
@@ -1978,20 +2765,272 @@
   }
 
   // ==========================================================================
-  // 11. DIGITAL SELF-ORDER QR MENU (CUSTOMER VIEW + PRINT QR CARD)
+  // 10E. HALAMAN ANALITIK JAM RAMAI (PEAK HOUR) & LAPORAN FOOD WASTE / VOID
   // ==========================================================================
-  function launchCustomerQrOrderScreen() {
+  function getAnalyticsFilteredData(period) {
+    const st = getCoreAppState();
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+    const last30Ms = Date.now() - 30 * 86400000;
+
+    const inPeriod = (dateStr) => {
+      if (period === "ALL") return true;
+      const ms = new Date(dateStr || 0).getTime();
+      if (isNaN(ms)) return false;
+      if (period === "TODAY") return ms >= startOfToday;
+      if (period === "MONTH") return ms >= startOfMonth;
+      if (period === "30D") return ms >= last30Ms;
+      return true;
+    };
+
+    const txs = (st?.transactions || []).filter((t) => inPeriod(t.date));
+    const wasteLogs = (st?.wasteLogs || []).filter((w) => inPeriod(w.date));
+
+    // Gabungkan data jurnal lama akun 5205 yang belum ada di wasteLogs
+    const knownRefs = new Set(wasteLogs.map((w) => w.ref).filter(Boolean));
+    (st?.journals || []).forEach((j) => {
+      if (!inPeriod(j.date) || knownRefs.has(j.ref)) return;
+      const entry = (j.entries || []).find((e) => String(e.accountCode) === "5205" && Number(e.debit || 0) > 0);
+      if (entry) {
+        wasteLogs.push({
+          id: j.id,
+          ref: j.ref,
+          date: j.date,
+          itemName: j.description || "Waste / Void Dapur",
+          qty: 1,
+          unitCost: Number(entry.debit),
+          totalCost: Number(entry.debit),
+          division: "FNB",
+          tableNumber: "-",
+          reason: "Jurnal 5205"
+        });
+      }
+    });
+
+    return { txs, wasteLogs };
+  }
+
+  function renderAnalyticsAndWasteView() {
+    const container = document.getElementById("module-container");
+    if (!container) return;
+    const st = getCoreAppState();
+    const period = fnbState.activeAnalyticsPeriod || "MONTH";
+    const { txs, wasteLogs } = getAnalyticsFilteredData(period);
+
+    const totalRevenue = txs.reduce((s, t) => s + Number(t.total || t.grandTotal || 0), 0);
+    const totalWasteCost = wasteLogs.reduce((s, w) => s + Number(w.totalCost || 0), 0);
+    const totalWasteQty = wasteLogs.reduce((s, w) => s + Number(w.qty || 1), 0);
+
+    // Hitung jam ramai (00–23)
+    const hours = Array.from({ length: 24 }, (_, h) => ({ hour: h, txCount: 0, revenue: 0 }));
+    txs.forEach((t) => {
+      const d = new Date(t.date || 0);
+      if (isNaN(d.getTime())) return;
+      const h = d.getHours();
+      hours[h].txCount += 1;
+      hours[h].revenue += Number(t.total || t.grandTotal || 0);
+    });
+    const maxHourTx = Math.max(1, ...hours.map((h) => h.txCount));
+    const peakHourObj = hours.reduce((best, cur) => (cur.txCount > best.txCount ? cur : best), hours[0]);
+
+    // Hitung menu paling menguntungkan
+    const menuMap = new Map();
+    const products = st?.products || [];
+    txs.forEach((t) => {
+      (t.items || []).forEach((it) => {
+        if (Number(it.price || 0) < 0 || it.isBillDiscountLine || it.isVoucherLine) return;
+        const key = String(it.productId || it.id || it.name);
+        const prod = products.find((p) => String(p.id) === String(it.productId || it.id));
+        const qty = Math.max(1, Number(it.qty || 1));
+        const rev = Number(it.price || 0) * qty;
+        const cost = Number(it.cost ?? prod?.cost ?? 0) * qty;
+        const prev = menuMap.get(key) || {
+          name: it.name || prod?.name || "Menu",
+          division: resolveProductDivision(it),
+          qty: 0,
+          revenue: 0,
+          cost: 0
+        };
+        prev.qty += qty;
+        prev.revenue += rev;
+        prev.cost += cost;
+        menuMap.set(key, prev);
+      });
+    });
+    const topMenus = Array.from(menuMap.values())
+      .map((m) => ({
+        ...m,
+        profit: m.revenue - m.cost,
+        marginPct: m.revenue > 0 ? Math.round(((m.revenue - m.cost) / m.revenue) * 100) : 0
+      }))
+      .sort((a, b) => b.profit - a.profit)
+      .slice(0, 15);
+
+    const periods = [
+      { id: "TODAY", label: "Hari Ini" },
+      { id: "MONTH", label: "Bulan Ini" },
+      { id: "30D", label: "30 Hari Terakhir" },
+      { id: "ALL", label: "Semua Waktu" }
+    ];
+
+    container.innerHTML = `
+      <div class="space-y-5 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-xl font-black tracking-tight">📊 Analitik Jam Ramai (Peak Hour) &amp; Laporan Waste</h2>
+            <p class="text-xs text-slate-400">Pantau jam tersibuk, menu paling menguntungkan, dan kerugian bahan baku akibat void dapur.</p>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            ${periods
+              .map(
+                (p) => `<button type="button" onclick="window.fnbActions.setAnalyticsPeriod('${p.id}')" class="px-3 py-1.5 rounded-xl font-extrabold cursor-pointer ${
+                  period === p.id ? "bg-cyanbrand-500 text-navy-950 shadow" : "bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                }">${p.label}</button>`
+              )
+              .join("")}
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div class="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <div class="text-[11px] text-slate-400 font-bold">Total Omzet</div>
+            <div class="text-lg font-black text-emerald-500 mt-1">${formatRupiah(totalRevenue)}</div>
+          </div>
+          <div class="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <div class="text-[11px] text-slate-400 font-bold">Total Transaksi</div>
+            <div class="text-lg font-black text-cyan-500 mt-1">${txs.length} struk</div>
+          </div>
+          <div class="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <div class="text-[11px] text-slate-400 font-bold">Jam Tersibuk (Peak Hour)</div>
+            <div class="text-lg font-black text-amber-500 mt-1">${peakHourObj.txCount > 0 ? `${String(peakHourObj.hour).padStart(2, "0")}:00 (${peakHourObj.txCount} tx)` : "-"}</div>
+          </div>
+          <div class="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-rose-500/40">
+            <div class="text-[11px] text-rose-400 font-bold">Kerugian Food Waste / Void</div>
+            <div class="text-lg font-black text-rose-500 mt-1">${formatRupiah(totalWasteCost)} <span class="text-[10px] font-bold text-slate-400">(${totalWasteQty} item)</span></div>
+          </div>
+        </div>
+
+        <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+          <h3 class="text-sm font-black">⏰ Grafik Jam Ramai (00:00 – 23:00)</h3>
+          <div class="overflow-x-auto pb-2">
+            <div class="min-w-[600px] h-44 flex items-end gap-1.5 pt-6 border-b border-slate-200 dark:border-slate-800">
+              ${hours
+                .map((h) => {
+                  const pct = h.txCount > 0 ? Math.max(8, Math.round((h.txCount / maxHourTx) * 100)) : 2;
+                  const isPeak = peakHourObj.txCount > 0 && h.hour === peakHourObj.hour;
+                  return `
+                  <div class="flex-1 flex flex-col items-center gap-1 h-full justify-end" title="${String(h.hour).padStart(2, "0")}:00 — ${h.txCount} transaksi (${formatRupiah(h.revenue)})">
+                    ${h.txCount > 0 ? `<span class="text-[9px] font-black ${isPeak ? "text-amber-500" : "text-slate-400"}">${h.txCount}</span>` : ""}
+                    <div class="w-full rounded-t-md ${isPeak ? "bg-amber-500" : h.txCount > 0 ? "bg-cyan-500" : "bg-slate-200 dark:bg-slate-800"}" style="height:${pct}%"></div>
+                    <span class="text-[9px] font-mono text-slate-400">${String(h.hour).padStart(2, "0")}</span>
+                  </div>
+                `;
+                })
+                .join("")}
+            </div>
+          </div>
+        </div>
+
+        <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+          <div class="p-3.5 font-black border-b border-slate-200 dark:border-slate-800">🏆 Top Menu Paling Menguntungkan</div>
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-100 dark:bg-slate-800/80 text-[11px] uppercase font-black">
+              <tr>
+                <th class="p-3">Menu</th>
+                <th class="p-3">Divisi</th>
+                <th class="p-3 text-right">Terjual</th>
+                <th class="p-3 text-right">Omzet</th>
+                <th class="p-3 text-right">Est. HPP</th>
+                <th class="p-3 text-right">Laba Kotor</th>
+                <th class="p-3 text-right">Margin</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+              ${
+                topMenus.length === 0
+                  ? `<tr><td colspan="7" class="p-6 text-center text-slate-400">Belum ada data penjualan pada periode ini.</td></tr>`
+                  : topMenus
+                      .map(
+                        (m) => `
+                  <tr>
+                    <td class="p-3 font-extrabold">${escapeHtml(m.name)}</td>
+                    <td class="p-3"><span class="px-2 py-0.5 rounded-full text-[10px] font-black ${m.division === "FNB" ? "bg-amber-500/20 text-amber-500" : "bg-cyan-500/20 text-cyan-500"}">${m.division}</span></td>
+                    <td class="p-3 text-right font-mono">${m.qty}</td>
+                    <td class="p-3 text-right font-mono">${formatRupiah(m.revenue)}</td>
+                    <td class="p-3 text-right font-mono text-slate-400">${formatRupiah(m.cost)}</td>
+                    <td class="p-3 text-right font-mono font-black text-emerald-500">${formatRupiah(m.profit)}</td>
+                    <td class="p-3 text-right font-mono font-bold">${m.marginPct}%</td>
+                  </tr>
+                `
+                      )
+                      .join("")
+              }
+            </tbody>
+          </table>
+        </div>
+
+        <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+          <div class="p-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <span class="font-black text-rose-500">🗑️ Laporan Food Waste &amp; Void Dapur</span>
+            <button type="button" onclick="window.fnbActions.exportWasteReportCsv()" class="px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-extrabold cursor-pointer">
+              📥 Export CSV
+            </button>
+          </div>
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-100 dark:bg-slate-800/80 text-[11px] uppercase font-black">
+              <tr>
+                <th class="p-3">Tanggal</th>
+                <th class="p-3">Item</th>
+                <th class="p-3">Meja</th>
+                <th class="p-3">Alasan</th>
+                <th class="p-3 text-right">Qty</th>
+                <th class="p-3 text-right">Total Kerugian (HPP)</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+              ${
+                wasteLogs.length === 0
+                  ? `<tr><td colspan="6" class="p-6 text-center text-slate-400">Tidak ada catatan Food Waste / Void pada periode ini.</td></tr>`
+                  : wasteLogs
+                      .map(
+                        (w) => `
+                  <tr>
+                    <td class="p-3 font-mono text-[11px]">${new Date(w.date).toLocaleString("id-ID")}</td>
+                    <td class="p-3 font-extrabold">${escapeHtml(w.itemName)}</td>
+                    <td class="p-3">${escapeHtml(w.tableNumber || "-")}</td>
+                    <td class="p-3 text-slate-400">${escapeHtml(w.reason || "-")}</td>
+                    <td class="p-3 text-right font-mono">${w.qty}</td>
+                    <td class="p-3 text-right font-mono font-black text-rose-500">${formatRupiah(w.totalCost)}</td>
+                  </tr>
+                `
+                      )
+                      .join("")
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  // ==========================================================================
+  // 11. DIGITAL SELF-ORDER QR MENU (SYNC DARI SUPABASE artur_products)
+  // ==========================================================================
+  async function launchCustomerQrOrderScreen() {
     const params = new URLSearchParams(window.location.search);
     const qrTable = params.get("qr_table");
     if (!qrTable) return;
 
     const qrTenant = (params.get("tenant") || getFnbTenantId()).trim().toUpperCase().replace(/^TENANT_/, "");
     const st = getCoreAppState();
-    const products = st?.products || [];
+    let products = Array.isArray(st?.products) ? [...st.products] : [];
     const storeName = st?.config?.storeName || "Artur POS Cafe & Minimarket";
 
     let qrCart = [];
     let searchKeyword = "";
+    let activeCategory = "ALL";
+    let activeModProduct = null;
 
     document.body.innerHTML = `
       <div class="min-h-screen bg-slate-950 text-slate-100 pb-28">
@@ -2005,220 +3044,17 @@
               🔔 Panggil / Minta Bill
             </button>
           </div>
-          <div class="max-w-2xl mx-auto mt-3">
+          <div class="max-w-2xl mx-auto mt-3 space-y-2">
             <input type="text" id="qr-search-input" placeholder="Cari menu favorit Anda..." class="w-full px-3.5 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-sm text-white placeholder-slate-400 focus:outline-none focus:border-cyan-400" />
+            <div id="qr-category-pills" class="flex items-center gap-1.5 overflow-x-auto pb-1"></div>
           </div>
         </header>
 
+        <div id="qr-toast" class="hidden fixed top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 text-xs font-black shadow-xl"></div>
+        <div id="qr-catalog-status" class="max-w-2xl mx-auto px-4 pt-3 text-[11px] text-slate-400">⏳ Memuat katalog menu terbaru...</div>
+
         <main id="qr-menu-grid-container" class="max-w-2xl mx-auto p-4 grid grid-cols-1 sm:grid-cols-2 gap-3"></main>
-
-        <div id="qr-bottom-cart-bar" class="fixed bottom-0 inset-x-0 bg-slate-900 border-t border-slate-800 p-3.5 z-40">
-          <div class="max-w-2xl mx-auto flex items-center justify-between gap-3">
-            <div>
-              <div class="text-[11px] text-slate-400">Total Pesanan Anda</div>
-              <div id="qr-cart-total-label" class="text-base font-black text-amber-400">Rp 0 (0 item)</div>
-            </div>
-            <button type="button" id="btn-qr-submit-order" class="px-5 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs shadow-lg cursor-pointer">
-              🚀 Kirim Pesanan ke Dapur
-            </button>
-          </div>
-        </div>
-      </div>
-    `;
-
-    const gridContainer = document.getElementById("qr-menu-grid-container");
-    const searchInput = document.getElementById("qr-search-input");
-    const totalLabel = document.getElementById("qr-cart-total-label");
-
-    function updateCartSummary() {
-      const qtyTotal = qrCart.reduce((s, x) => s + x.qty, 0);
-      const rpTotal = qrCart.reduce((s, x) => s + x.price * x.qty, 0);
-      if (totalLabel) totalLabel.textContent = `${formatRupiah(rpTotal)} (${qtyTotal} item)`;
-    }
-
-    function renderQrProductsGrid() {
-      if (!gridContainer) return;
-      const filtered = products.filter((p) => {
-        if (!searchKeyword) return true;
-        return (
-          String(p.name || "").toLowerCase().includes(searchKeyword) ||
-          String(p.category || "").toLowerCase().includes(searchKeyword)
-        );
-      });
-
-      gridContainer.innerHTML = filtered
-        .map((p) => {
-          const inCart = qrCart.find((c) => c.id === p.id);
-          const qty = inCart ? inCart.qty : 0;
-          return `
-            <div class="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 flex flex-col justify-between gap-3">
-              <div class="flex gap-3">
-                ${
-                  p.imageUrl
-                    ? `<img src="${escapeHtml(p.imageUrl)}" class="w-16 h-16 rounded-xl object-cover shrink-0 bg-slate-800" />`
-                    : `<div class="w-16 h-16 rounded-xl bg-slate-800 flex items-center justify-center text-2xl shrink-0">🍽️</div>`
-                }
-                <div class="min-w-0">
-                  <div class="font-extrabold text-sm truncate">${escapeHtml(p.name)}</div>
-                  <div class="text-[11px] text-slate-400 line-clamp-2 mt-0.5">${escapeHtml(p.description || p.category || "")}</div>
-                  <div class="text-sm font-black text-cyan-400 mt-1">${formatRupiah(p.price)}</div>
-                </div>
-              </div>
-              <div class="flex items-center justify-end gap-2">
-                ${
-                  qty > 0
-                    ? `<button type="button" data-dec="${p.id}" class="w-8 h-8 rounded-lg bg-slate-800 font-black text-base cursor-pointer">-</button>
-                       <span class="font-black text-sm px-2">${qty}</span>`
-                    : ""
-                }
-                <button type="button" data-inc="${p.id}" class="px-3.5 py-1.5 rounded-xl bg-cyan-500 text-slate-950 font-black text-xs cursor-pointer">
-                  + Tambah
-                </button>
-              </div>
-            </div>
-          `;
-        })
-        .join("");
-
-      gridContainer.querySelectorAll("[data-inc]").forEach((btn) => {
-        btn.onclick = () => {
-          const prod = products.find((x) => String(x.id) === String(btn.getAttribute("data-inc")));
-          if (!prod) return;
-          const existing = qrCart.find((c) => c.id === prod.id);
-          if (existing) existing.qty += 1;
-          else qrCart.push({ id: prod.id, productId: prod.id, name: prod.name, price: Number(prod.price || 0), qty: 1 });
-          updateCartSummary();
-          renderQrProductsGrid();
-        };
-      });
-
-      gridContainer.querySelectorAll("[data-dec]").forEach((btn) => {
-        btn.onclick = () => {
-          const id = btn.getAttribute("data-dec");
-          const idx = qrCart.findIndex((c) => String(c.id) === String(id));
-          if (idx >= 0) {
-            qrCart[idx].qty -= 1;
-            if (qrCart[idx].qty <= 0) qrCart.splice(idx, 1);
-          }
-          updateCartSummary();
-          renderQrProductsGrid();
-        };
-      });
-    }
-
-    if (searchInput) {
-      searchInput.addEventListener("input", (e) => {
-        searchKeyword = String(e.target.value || "").trim().toLowerCase();
-        renderQrProductsGrid();
-      });
-    }
-
-    const callBtn = document.getElementById("btn-qr-call-waiter");
-    if (callBtn) {
-      callBtn.onclick = async () => {
-        const sb = getSupaClient();
-        if (!sb) return;
-        callBtn.disabled = true;
-        callBtn.textContent = "⏳ Memanggil Pelayan...";
-        const now = new Date().toISOString();
-        const tblId = `${qrTenant}-TBL-${String(qrTable).padStart(2, "0")}`;
-        await sb.from("artur_tables").upsert(
-          {
-            id: tblId,
-            tenant_id: qrTenant,
-            table_number: String(qrTable),
-            status: "MENUNGGU_BILL",
-            updated_at: now
-          },
-          { onConflict: "id" }
-        );
-        callBtn.textContent = "✅ Pelayan Sudah Dipanggil!";
-        setTimeout(() => {
-          callBtn.disabled = false;
-          callBtn.textContent = "🔔 Panggil / Minta Bill";
-        }, 5000);
-      };
-    }
-
-    const submitBtn = document.getElementById("btn-qr-submit-order");
-    if (submitBtn) {
-      submitBtn.onclick = async () => {
-        if (!qrCart.length) return;
-        const sb = getSupaClient();
-        if (!sb) return;
-        submitBtn.disabled = true;
-        submitBtn.textContent = "⏳ Mengirim ke Dapur...";
-
-        const now = new Date().toISOString();
-        const billId = `BILL-QR-${Date.now()}`;
-        const subtotal = qrCart.reduce((s, x) => s + x.price * x.qty, 0);
-
-        await sb.from("artur_open_bills").upsert(
-          {
-            id: billId,
-            tenant_id: qrTenant,
-            table_id: `${qrTenant}-TBL-${String(qrTable).padStart(2, "0")}`,
-            table_number: String(qrTable),
-            customer_name: `Tamu QR Meja ${qrTable}`,
-            status: "OPEN",
-            source: "QR_SELF_ORDER",
-            has_unread_qr_order: true,
-            items_json: qrCart,
-            subtotal,
-            grand_total: subtotal,
-            opened_at: now,
-            updated_at: now
-          },
-          { onConflict: "id" }
-        );
-
-        const kdsTickets = createMultiStationKdsTickets({
-          tenantId: qrTenant,
-          billId,
-          tableNumber: String(qrTable),
-          orderType: "QR_ORDER",
-          items: qrCart,
-          notes: `Self-Order QR Meja ${qrTable}`,
-          now
-        });
-        if (kdsTickets.length > 0) {
-          await sb.from("artur_kds_orders").upsert(kdsTickets, { onConflict: "id" });
-        }
-
-        qrCart = [];
-        updateCartSummary();
-        renderQrProductsGrid();
-        submitBtn.disabled = false;
-        submitBtn.textContent = "✅ Pesanan Terkirim ke Dapur!";
-        setTimeout(() => {
-          submitBtn.textContent = "🚀 Kirim Pesanan ke Dapur";
-        }, 4000);
-      };
-    }
-
-    renderQrProductsGrid();
-  }
-
-  // ==========================================================================
-  // 12. AKSI INTERAKTIF GLOBAL (window.fnbActions)
-  // ==========================================================================
-  window.fnbActions = {
-    setTableAreaFilter(area) {
-      fnbState.activeTableAreaFilter = area || "ALL";
-      renderFnbTablesView();
-    },
-
-    acknowledgeAlertAndOpenTable(tableNumber, billId) {
-      document.getElementById("fnb-floating-alert-banner")?.remove();
-      const tbl = fnbState.tables.find((t) => String(t.table_number) === String(tableNumber));
-      if (tbl && tbl.status === "MENUNGGU_BILL") {
-        tbl.status = billId ? "TERISI" : "KOSONG";
-        tbl.updated_at = new Date().toISOString();
-        syncTablesToCloud([tbl]);
-      }
-      if (billId) {
-        const bill = fnbState.openBills.find((b) => b.id === billId);
-        if (bill) {
+        <footer class="max-w-2xl mx-auto px-4 pb-6 text-center text-[10px] font-mono text-slate-600">ARTUR POS v${ARTUR_FNB_VERSION}</footer>
           bill.has_unread_qr_order = false;
           syncFnbToCloud(bill, null);
         }
@@ -2365,37 +3201,37 @@
     openSplitBillModal(billId) {
       const bill = fnbState.openBills.find((b) => b.id === billId && b.status === "OPEN");
       if (!bill || typeof openModal !== "function") {
-        if (typeof showToast === "function") showToast("Open bill meja tidak ditemukan.", "warning");
+      const filtered = products.filter((p) => {
+        if (activeCategory !== "ALL" && String(p.category || "Umum") !== activeCategory) return false;
+        if (!searchKeyword) return true;
+        return (
+          String(p.name || "").toLowerCase().includes(searchKeyword) ||
+          String(p.category || "").toLowerCase().includes(searchKeyword)
+        );
+      });
+
+      if (!filtered.length) {
+        gridContainer.innerHTML = `<div class="col-span-full p-10 text-center text-xs text-slate-400 rounded-2xl border border-dashed border-slate-800">Menu tidak ditemukan atau belum disinkronkan oleh kasir.</div>`;
         return;
       }
 
-      const items = bill.items_json || [];
-      if (!items.length) {
-        if (typeof showToast === "function") showToast("Belum ada item untuk di-split.", "warning");
-        return;
-      }
-
-      openModal(
-        `
-        <div class="p-6 space-y-4 text-xs">
-          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
-            <div>
-              <h3 class="text-base font-black">✂️ Split Bill — Meja ${escapeHtml(bill.table_number)}</h3>
-              <p class="text-[11px] text-slate-400">Pilih item &amp; jumlah yang akan dibayar sekarang. Sisa item tetap tersimpan di meja.</p>
-            </div>
-            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
-          </div>
-
-          <div class="space-y-2 max-h-72 overflow-y-auto pr-1">
-            ${items
-              .map(
-                (it, idx) => `
-              <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 flex items-center justify-between gap-3">
-                <label class="flex items-center gap-2.5 flex-1 min-w-0 cursor-pointer">
-                  <input type="checkbox" id="split-chk-${idx}" class="w-4 h-4 accent-purple-600 shrink-0" checked />
-                  <div class="min-w-0">
-                    <div class="font-extrabold truncate">${escapeHtml(it.name)}</div>
-                    <div class="text-[11px] text-slate-400">${formatRupiah(it.price)} • Maks qty: <b>${Number(it.qty || 1)}</b></div>
+      gridContainer.innerHTML = filtered
+        .map((p) => {
+          const matchingItems = qrCart.filter((c) => String(c.productId) === String(p.id));
+          const qty = matchingItems.reduce((s, x) => s + x.qty, 0);
+          const hasModifiers = Array.isArray(p.modifiers) && p.modifiers.length > 0;
+          return `
+            <div class="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 flex flex-col justify-between gap-3">
+              <div class="flex gap-3">
+                ${
+                  p.imageUrl
+                    ? `<img src="${escapeHtml(p.imageUrl)}" onerror="this.onerror=null;this.src='https://placehold.co/120x120/1e293b/38bdf8?text=MENU';" class="w-16 h-16 rounded-xl object-cover shrink-0 bg-slate-800" />`
+                    : `<div class="w-16 h-16 rounded-xl bg-slate-800 flex items-center justify-center text-2xl shrink-0">🍽️</div>`
+                }
+                <div class="min-w-0">
+                  <div class="flex items-center gap-1.5">
+                    <div class="font-extrabold text-sm truncate">${escapeHtml(p.name)}</div>
+                    ${p.isBestSeller ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[9px] font-black shrink-0">★ TOP</span>` : ""}
                   </div>
                 </label>
                 <div class="flex items-center gap-1.5 shrink-0">
@@ -2683,20 +3519,95 @@
         const cleanTenant = getFnbTenantId();
         if (sb) {
           await sb.from("artur_open_bills").upsert(
-            [
-              { ...tgtBill, tenant_id: cleanTenant },
-              { ...srcBill, tenant_id: cleanTenant }
-            ],
-            { onConflict: "id" }
-          );
-          await sb.from("artur_tables").upsert(
-            [
-              { ...srcTbl, tenant_id: cleanTenant },
-              { ...tgtTbl, tenant_id: cleanTenant }
-            ],
-            { onConflict: "id" }
-          );
+          {
+            id: billId,
+            tenant_id: qrTenant,
+            table_id: `${qrTenant}-TBL-${String(qrTable).padStart(2, "0")}`,
+            table_number: String(qrTable),
+            customer_name: `Tamu QR Meja ${qrTable}`,
+            status: "OPEN",
+            source: "QR_SELF_ORDER",
+            has_unread_qr_order: true,
+            bom_deducted: false,
+            items_json: qrCart,
+            subtotal,
+            grand_total: subtotal,
+            opened_at: now,
+            updated_at: now
+          },
+          { onConflict: "id" }
+        );
+        setTimeout(() => {
+          submitBtn.textContent = "🚀 Kirim Pesanan ke Dapur";
+        }, 4000);
+      };
+    }
+
+    const renderQrCategories = () => {
+      const catEl = document.getElementById("qr-category-pills");
+      if (!catEl) return;
+      const cats = ["ALL", ...Array.from(new Set(products.map((p) => String(p.category || "Umum"))))];
+      catEl.innerHTML = cats
+        .map(
+          (c) => `<button type="button" data-qr-cat="${escapeHtml(c)}" class="px-3 py-1 rounded-full text-[11px] font-extrabold shrink-0 cursor-pointer ${
+            activeCategory === c ? "bg-cyan-500 text-slate-950" : "bg-slate-800 text-slate-300"
+          }">${escapeHtml(c === "ALL" ? "Semua" : c)}</button>`
+        )
+        .join("");
+      catEl.querySelectorAll("[data-qr-cat]").forEach((btn) => {
+        btn.onclick = () => {
+          activeCategory = btn.getAttribute("data-qr-cat") || "ALL";
+          renderQrCategories();
+          renderQrProductsGrid();
+        };
+      });
+    };
+
+    // Tarik katalog menu terbaru dari Supabase artur_products agar selalu tampil di HP tamu
+    const statusEl = document.getElementById("qr-catalog-status");
+    try {
+      const sb = getSupaClient();
+      if (sb && qrTenant && qrTenant !== "DEFAULT_TENANT") {
+        const { data, error } = await sb
+          .from("artur_products")
+          .select("*")
+          .eq("tenant_id", qrTenant)
+          .eq("is_active", true)
+          .order("is_best_seller", { ascending: false })
+          .order("name", { ascending: true });
+
+        if (!error && Array.isArray(data) && data.length > 0) {
+          products = data.map((row) => ({
+            id: row.product_id || row.id,
+            name: row.name,
+            category: row.category || "Umum",
+            price: Number(row.price || 0),
+            cost: Number(row.cost || 0),
+            stock: Number(row.stock || 0),
+            imageUrl: row.image_url || "",
+            description: row.description || "",
+            itemDivision: row.item_division || "FNB",
+            kdsStation: row.kds_station || "KITCHEN",
+            isBestSeller: Boolean(row.is_best_seller),
+            modifiers: Array.isArray(row.modifiers_json) ? row.modifiers_json : [],
+            bom: Array.isArray(row.bom_json) ? row.bom_json : []
+          }));
+          if (statusEl) statusEl.textContent = `✅ ${products.length} menu live tersinkron dari Cloud`;
+        } else if (statusEl) {
+          statusEl.textContent = products.length
+            ? `ℹ️ Menampilkan ${products.length} menu lokal`
+            : `⚠️ Katalog Cloud kosong — minta kasir klik "Sinkron Katalog QR"`;
         }
+      } else if (statusEl) {
+        statusEl.textContent = "";
+      }
+    } catch (e) {
+      if (statusEl) statusEl.textContent = products.length ? `ℹ️ Menampilkan ${products.length} menu offline` : "";
+    }
+
+    renderQrCategories();
+    renderQrProductsGrid();
+  }
       } catch (e) {}
 
       if (typeof showToast === "function") {
@@ -2754,11 +3665,13 @@
 
       const removed = bill.items_json.splice(itemIdx, 1)[0];
       bill.subtotal = bill.items_json.reduce((s, x) => s + Number(x.price || 0) * Number(x.qty || 1), 0);
-      bill.grand_total = bill.subtotal;
+      bill.grand_total = computeBillTotals(bill).grandTotal;
       bill.updated_at = new Date().toISOString();
 
       if (isCookedWaste) {
-        postVoidWasteJournal({ item: removed, tableNumber: bill.table_number });
+        postVoidWasteJournal({ item: removed, tableNumber: bill.table_number, reason: "Void Dapur (Sudah Dimasak)" });
+      } else if (removed.bomDeducted) {
+        restoreBomIngredientsForItem(removed);
       }
 
       if (bill.items_json.length === 0) {
@@ -2844,9 +3757,13 @@
       }
 
       const clonedItems = JSON.parse(JSON.stringify(currentCart));
+      deductBomIngredientsForItems(clonedItems, `Meja ${tbl.table_number}`);
+      clonedItems.forEach((it) => {
+        if (Number(it.price || 0) >= 0) it.bomDeducted = true;
+      });
       bill.items_json = [...(bill.items_json || []), ...clonedItems];
       bill.subtotal = bill.items_json.reduce((s, x) => s + Number(x.price || 0) * Number(x.qty || 1), 0);
-      bill.grand_total = bill.subtotal;
+      bill.grand_total = computeBillTotals(bill).grandTotal;
       bill.updated_at = now;
 
       tbl.status = "TERISI";
@@ -2887,7 +3804,24 @@
       const bill = fnbState.openBills.find((b) => b.id === billId);
       if (!bill) return;
 
-      const items = JSON.parse(JSON.stringify(bill.items_json || []));
+      const totals = computeBillTotals(bill);
+      const items = totals.lineDetails.map((d) => {
+        const netUnitPrice = d.qty > 0 ? Math.round(d.net / d.qty) : d.unitPrice;
+        return {
+          ...JSON.parse(JSON.stringify(d.item)),
+          price: netUnitPrice,
+          basePriceBeforeDisc: d.unitPrice
+        };
+      });
+      if (totals.billDiscountRp > 0) {
+        items.push({
+          id: "BILLDISC-" + bill.id,
+          name: `Diskon Bill Meja ${bill.table_number}`,
+          price: -totals.billDiscountRp,
+          qty: 1,
+          isBillDiscountLine: true
+        });
+      }
       if (typeof cart !== "undefined") {
         cart.length = 0;
         items.forEach((i) => cart.push(i));
@@ -3223,11 +4157,51 @@
       openModal(
         `
         <div class="p-6 space-y-4 text-xs">
-          <h3 class="text-base font-black">+ Buat Voucher Sekali Pakai</h3>
-          <input id="inp-voucher-code" type="text" placeholder="Contoh: HEMAT10K" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono uppercase" />
-          <input id="inp-voucher-amount" type="number" placeholder="Nominal potongan (Rp)" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
-          <div class="flex justify-end gap-2">
-            <button type="button" onclick="window.fnbActions.saveNewVoucher()" class="px-4 py-2 rounded-xl bg-emerald-600 text-white font-extrabold cursor-pointer">Simpan Voucher</button>
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black">+ Buat Voucher / Promo Baru</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <div class="space-y-3">
+            <div>
+              <label class="font-bold block mb-1">Kode Voucher</label>
+              <input id="inp-voucher-code" type="text" placeholder="Contoh: PROMO15" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono uppercase" />
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="font-bold block mb-1">Tipe Diskon</label>
+                <select id="inp-voucher-type" onchange="const mx=document.getElementById('wrap-voucher-max');if(mx)mx.classList.toggle('hidden',this.value!=='PERCENT');" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
+                  <option value="FIXED">Nominal (Rp)</option>
+                  <option value="PERCENT">Persentase (%)</option>
+                </select>
+              </div>
+              <div>
+                <label class="font-bold block mb-1">Nilai Diskon</label>
+                <input id="inp-voucher-amount" type="number" placeholder="10000 atau 15" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+            </div>
+            <div id="wrap-voucher-max" class="hidden">
+              <label class="font-bold block mb-1">Maksimal Potongan (Rp) — khusus %</label>
+              <input id="inp-voucher-max" type="number" value="0" placeholder="0 = tanpa batas" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="font-bold block mb-1">Min. Belanja (Rp)</label>
+                <input id="inp-voucher-min" type="number" value="0" placeholder="Misal: 50000" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+              <div>
+                <label class="font-bold block mb-1">Kuota Pemakaian</label>
+                <input id="inp-voucher-quota" type="number" min="1" value="1" placeholder="Misal: 50" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Masa Aktif (Berlaku Sampai)</label>
+              <input id="inp-voucher-valid-until" type="date" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              <p class="text-[10px] text-slate-400 mt-1">Kosongkan jika voucher berlaku tanpa batas waktu.</p>
+            </div>
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.saveNewVoucher()" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold cursor-pointer">Simpan Voucher</button>
           </div>
         </div>
       `,
@@ -3237,15 +4211,171 @@
 
     saveNewVoucher() {
       const code = document.getElementById("inp-voucher-code")?.value.trim().toUpperCase();
-      const amount = Number(document.getElementById("inp-voucher-amount")?.value || 0);
-      if (!code || amount <= 0) return;
+      const discountType = document.getElementById("inp-voucher-type")?.value || "FIXED";
+      const val = Number(document.getElementById("inp-voucher-amount")?.value || 0);
+      const maxDiscount = Math.max(0, Number(document.getElementById("inp-voucher-max")?.value || 0));
+      const minPurchase = Math.max(0, Number(document.getElementById("inp-voucher-min")?.value || 0));
+      const quota = Math.max(1, Number(document.getElementById("inp-voucher-quota")?.value || 1));
+      const validUntil = document.getElementById("inp-voucher-valid-until")?.value.trim() || "";
+      if (!code || val <= 0) {
+        if (typeof showToast === "function") showToast("Kode dan nilai diskon wajib diisi!", "warning");
+        return;
+      }
+      if (discountType === "PERCENT" && val > 100) {
+        if (typeof showToast === "function") showToast("Diskon persentase maksimal 100%!", "warning");
+        return;
+      }
       const st = getCoreAppState();
       if (!Array.isArray(st.vouchers)) st.vouchers = [];
-      st.vouchers.unshift({ id: "VCR-" + Date.now(), code, discountAmount: amount, used: false });
+      st.vouchers.unshift({
+        id: "VCR-" + Date.now(),
+        code,
+        discountType,
+        discountValue: val,
+        discountAmount: discountType === "FIXED" ? val : maxDiscount || val,
+        maxDiscount,
+        minPurchase,
+        quota,
+        usedCount: 0,
+        validUntil,
+        used: false
+      });
       persistCoreStateToCloud();
       updateSidebarBadges();
       if (typeof closeModal === "function") closeModal();
       renderVouchersAndBundlesView();
+      if (typeof showToast === "function") showToast(`Voucher ${code} berhasil dibuat!`, "success");
+    },
+
+    openEditVoucherModal(voucherId) {
+      const st = getCoreAppState();
+      const v = (st?.vouchers || []).find((x) => String(x.id) === String(voucherId));
+      if (!v || typeof openModal !== "function") return;
+      const dType = String(v.discountType || "FIXED").toUpperCase();
+      const dVal = Number(v.discountValue ?? v.discountAmount ?? 0);
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black">✏️ Edit Voucher</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <div class="space-y-3">
+            <div>
+              <label class="font-bold block mb-1">Kode Voucher</label>
+              <input id="edit-voucher-code" type="text" value="${escapeHtml(v.code)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono uppercase" />
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="font-bold block mb-1">Tipe Diskon</label>
+                <select id="edit-voucher-type" onchange="const mx=document.getElementById('wrap-edit-voucher-max');if(mx)mx.classList.toggle('hidden',this.value!=='PERCENT');" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
+                  <option value="FIXED" ${dType === "FIXED" ? "selected" : ""}>Nominal (Rp)</option>
+                  <option value="PERCENT" ${dType === "PERCENT" ? "selected" : ""}>Persentase (%)</option>
+                </select>
+              </div>
+              <div>
+                <label class="font-bold block mb-1">Nilai Diskon</label>
+                <input id="edit-voucher-amount" type="number" value="${dVal}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+            </div>
+            <div id="wrap-edit-voucher-max" class="${dType === "PERCENT" ? "" : "hidden"}">
+              <label class="font-bold block mb-1">Maksimal Potongan (Rp)</label>
+              <input id="edit-voucher-max" type="number" value="${Number(v.maxDiscount || 0)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+            </div>
+            <div class="grid grid-cols-3 gap-2">
+              <div>
+                <label class="font-bold block mb-1">Min. Belanja</label>
+                <input id="edit-voucher-min" type="number" value="${Number(v.minPurchase || 0)}" class="w-full px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+              <div>
+                <label class="font-bold block mb-1">Kuota</label>
+                <input id="edit-voucher-quota" type="number" min="1" value="${getVoucherQuota(v)}" class="w-full px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+              <div>
+                <label class="font-bold block mb-1">Terpakai</label>
+                <input id="edit-voucher-used-count" type="number" min="0" value="${getVoucherUsedCount(v)}" class="w-full px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Masa Aktif (Berlaku Sampai)</label>
+              <input id="edit-voucher-valid-until" type="date" value="${escapeHtml(v.validUntil || "")}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+            </div>
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.saveEditedVoucher('${escapeHtml(v.id)}')" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold cursor-pointer">Simpan Perubahan</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    saveEditedVoucher(voucherId) {
+      const st = getCoreAppState();
+      const v = (st?.vouchers || []).find((x) => String(x.id) === String(voucherId));
+      if (!v) return;
+      const code = document.getElementById("edit-voucher-code")?.value.trim().toUpperCase();
+      const discountType = document.getElementById("edit-voucher-type")?.value || "FIXED";
+      const val = Number(document.getElementById("edit-voucher-amount")?.value || 0);
+      if (!code || val <= 0) return;
+      if (discountType === "PERCENT" && val > 100) {
+        if (typeof showToast === "function") showToast("Diskon persentase maksimal 100%!", "warning");
+        return;
+      }
+      const maxDiscount = Math.max(0, Number(document.getElementById("edit-voucher-max")?.value || 0));
+      const minPurchase = Math.max(0, Number(document.getElementById("edit-voucher-min")?.value || 0));
+      const quota = Math.max(1, Number(document.getElementById("edit-voucher-quota")?.value || 1));
+      const usedCount = Math.max(0, Number(document.getElementById("edit-voucher-used-count")?.value || 0));
+
+      v.code = code;
+      v.discountType = discountType;
+      v.discountValue = val;
+      v.discountAmount = discountType === "FIXED" ? val : maxDiscount || val;
+      v.maxDiscount = maxDiscount;
+      v.minPurchase = minPurchase;
+      v.quota = quota;
+      v.usedCount = usedCount;
+      v.used = usedCount >= quota;
+      v.validUntil = document.getElementById("edit-voucher-valid-until")?.value.trim() || "";
+      persistCoreStateToCloud();
+      updateSidebarBadges();
+      if (typeof closeModal === "function") closeModal();
+      renderVouchersAndBundlesView();
+      if (typeof showToast === "function") showToast(`Voucher ${v.code} berhasil diperbarui!`, "success");
+    },
+
+    confirmDeleteVoucher(voucherId) {
+      const st = getCoreAppState();
+      const v = (st?.vouchers || []).find((x) => String(x.id) === String(voucherId));
+      if (!v || typeof openModal !== "function") return;
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black text-rose-500">🗑️ Hapus Voucher?</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <p>Yakin ingin menghapus voucher <b class="font-mono">${escapeHtml(v.code)}</b>?</p>
+          <div class="flex justify-end gap-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.deleteVoucher('${escapeHtml(v.id)}')" class="px-4 py-2 rounded-xl bg-rose-600 text-white font-extrabold cursor-pointer">Ya, Hapus</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    deleteVoucher(voucherId) {
+      const st = getCoreAppState();
+      if (!st || !Array.isArray(st.vouchers)) return;
+      st.vouchers = st.vouchers.filter((x) => String(x.id) !== String(voucherId));
+      persistCoreStateToCloud();
+      updateSidebarBadges();
+      if (typeof closeModal === "function") closeModal();
+      renderVouchersAndBundlesView();
+      if (typeof showToast === "function") showToast("Voucher berhasil dihapus.", "success");
     },
 
     openApplyVoucherModal() {
@@ -3253,9 +4383,13 @@
       openModal(
         `
         <div class="p-6 space-y-4 text-xs">
-          <h3 class="text-base font-black">🎟️ Gunakan Kode Voucher</h3>
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black">🎟️ Gunakan Kode Voucher</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
           <input id="inp-use-voucher-code" type="text" placeholder="Masukkan kode voucher..." class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono uppercase" />
           <div class="flex justify-end gap-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
             <button type="button" onclick="window.fnbActions.applyVoucherToCart()" class="px-4 py-2 rounded-xl bg-emerald-600 text-white font-extrabold cursor-pointer">Gunakan</button>
           </div>
         </div>
@@ -3266,27 +4400,63 @@
 
     applyVoucherToCart() {
       const code = document.getElementById("inp-use-voucher-code")?.value.trim().toUpperCase();
-      const st = getCoreAppState();
-      const v = (st?.vouchers || []).find((x) => x.code === code && !x.used);
-      if (!v) {
-        if (typeof showToast === "function") showToast("Voucher tidak ditemukan atau sudah dipakai!", "warning");
+      const targetCart = typeof cart !== "undefined" ? cart : window.cart;
+      if (!Array.isArray(targetCart) || !targetCart.length) {
+        if (typeof showToast === "function") showToast("Keranjang masih kosong!", "warning");
         return;
       }
-      v.used = true;
-      const targetCart = typeof cart !== "undefined" ? cart : window.cart;
-      if (Array.isArray(targetCart)) {
-        targetCart.push({
-          id: v.id,
-          name: `Voucher ${v.code}`,
-          price: -Number(v.discountAmount),
-          qty: 1
-        });
+      if (targetCart.some((it) => it.isVoucherLine && String(it.voucherCode) === code)) {
+        if (typeof showToast === "function") showToast(`Voucher ${code} sudah terpasang di keranjang!`, "warning");
+        return;
       }
+      const st = getCoreAppState();
+      const v = (st?.vouchers || []).find((x) => x.code === code);
+      if (!v) {
+        if (typeof showToast === "function") showToast("Voucher tidak ditemukan!", "warning");
+        return;
+      }
+      if (isVoucherExhausted(v)) {
+        if (typeof showToast === "function") showToast(`Kuota voucher ${v.code} sudah habis (${getVoucherUsedCount(v)}/${getVoucherQuota(v)})!`, "warning");
+        return;
+      }
+      if (isPromoExpired(v.validUntil)) {
+        if (typeof showToast === "function") {
+          showToast(`Voucher ${v.code} sudah kadaluarsa (${formatPromoDate(v.validUntil)})!`, "warning");
+        }
+        return;
+      }
+      const cartSubtotal = targetCart.reduce((s, it) => {
+        const p = Number(it.price || 0);
+        return p > 0 ? s + p * Number(it.qty || 1) : s;
+      }, 0);
+      const minReq = Number(v.minPurchase || 0);
+      if (cartSubtotal < minReq) {
+        if (typeof showToast === "function") {
+          showToast(`Minimal belanja ${formatRupiah(minReq)} untuk memakai voucher ${v.code}!`, "warning");
+        }
+        return;
+      }
+
+      const discountRp = computeVoucherDiscount(v, cartSubtotal);
+      if (discountRp <= 0) return;
+
+      v.usedCount = getVoucherUsedCount(v) + 1;
+      v.used = v.usedCount >= getVoucherQuota(v);
+
+      targetCart.push({
+        id: `${v.id}-${Date.now()}`,
+        name: `Voucher ${v.code}${String(v.discountType).toUpperCase() === "PERCENT" ? ` (${v.discountValue}%)` : ""}`,
+        price: -discountRp,
+        qty: 1,
+        isVoucherLine: true,
+        voucherCode: v.code
+      });
+
       persistCoreStateToCloud();
       updateSidebarBadges();
       if (typeof closeModal === "function") closeModal();
       rerenderPosScreen();
-      if (typeof showToast === "function") showToast(`Voucher ${v.code} (-${formatRupiah(v.discountAmount)}) berhasil dipakai!`, "success");
+      if (typeof showToast === "function") showToast(`Voucher ${v.code} (-${formatRupiah(discountRp)}) berhasil dipakai!`, "success");
     },
 
     openAddBundleModal() {
@@ -3294,11 +4464,31 @@
       openModal(
         `
         <div class="p-6 space-y-4 text-xs">
-          <h3 class="text-base font-black">+ Buat Paket Combo Menu</h3>
-          <input id="inp-bundle-name" type="text" placeholder="Contoh: Paket Kopi + Croissant" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
-          <input id="inp-bundle-desc" type="text" placeholder="Isi paket..." class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
-          <input id="inp-bundle-price" type="number" placeholder="Harga paket (Rp)" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
-          <div class="flex justify-end gap-2">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black">+ Buat Paket Combo Menu</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <div class="space-y-3">
+            <div>
+              <label class="font-bold block mb-1">Nama Paket</label>
+              <input id="inp-bundle-name" type="text" placeholder="Contoh: Paket Kopi + Croissant" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Isi Paket / Deskripsi</label>
+              <input id="inp-bundle-desc" type="text" placeholder="Contoh: 1 Es Kopi Susu + 1 Butter Croissant" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Harga Paket (Rp)</label>
+              <input id="inp-bundle-price" type="number" placeholder="Contoh: 45000" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Masa Aktif (Berlaku Sampai)</label>
+              <input id="inp-bundle-valid-until" type="date" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              <p class="text-[10px] text-slate-400 mt-1">Kosongkan jika paket berlaku tanpa batas waktu.</p>
+            </div>
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
             <button type="button" onclick="window.fnbActions.saveNewBundle()" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">Simpan Paket</button>
           </div>
         </div>
@@ -3311,20 +4501,121 @@
       const name = document.getElementById("inp-bundle-name")?.value.trim();
       const itemsDesc = document.getElementById("inp-bundle-desc")?.value.trim() || "";
       const price = Number(document.getElementById("inp-bundle-price")?.value || 0);
-      if (!name || price <= 0) return;
+      const validUntil = document.getElementById("inp-bundle-valid-until")?.value.trim() || "";
+      if (!name || price <= 0) {
+        if (typeof showToast === "function") showToast("Nama dan harga paket wajib diisi!", "warning");
+        return;
+      }
       const st = getCoreAppState();
       if (!Array.isArray(st.comboBundles)) st.comboBundles = [];
-      st.comboBundles.unshift({ id: "BND-" + Date.now(), name, itemsDesc, price });
+      st.comboBundles.unshift({ id: "BND-" + Date.now(), name, itemsDesc, price, validUntil });
       persistCoreStateToCloud();
       updateSidebarBadges();
       if (typeof closeModal === "function") closeModal();
       renderVouchersAndBundlesView();
+      if (typeof showToast === "function") showToast(`Paket "${name}" berhasil dibuat!`, "success");
+    },
+
+    openEditBundleModal(bundleId) {
+      const st = getCoreAppState();
+      const b = (st?.comboBundles || []).find((x) => String(x.id) === String(bundleId));
+      if (!b || typeof openModal !== "function") return;
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black">✏️ Edit Paket Combo</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <div class="space-y-3">
+            <div>
+              <label class="font-bold block mb-1">Nama Paket</label>
+              <input id="edit-bundle-name" type="text" value="${escapeHtml(b.name)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Isi Paket / Deskripsi</label>
+              <input id="edit-bundle-desc" type="text" value="${escapeHtml(b.itemsDesc || "")}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Harga Paket (Rp)</label>
+              <input id="edit-bundle-price" type="number" value="${Number(b.price || 0)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Masa Aktif (Berlaku Sampai)</label>
+              <input id="edit-bundle-valid-until" type="date" value="${escapeHtml(b.validUntil || "")}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+            </div>
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.saveEditedBundle('${escapeHtml(b.id)}')" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">Simpan Perubahan</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    saveEditedBundle(bundleId) {
+      const st = getCoreAppState();
+      const b = (st?.comboBundles || []).find((x) => String(x.id) === String(bundleId));
+      if (!b) return;
+      const name = document.getElementById("edit-bundle-name")?.value.trim();
+      const price = Number(document.getElementById("edit-bundle-price")?.value || 0);
+      if (!name || price <= 0) return;
+      b.name = name;
+      b.itemsDesc = document.getElementById("edit-bundle-desc")?.value.trim() || "";
+      b.price = price;
+      b.validUntil = document.getElementById("edit-bundle-valid-until")?.value.trim() || "";
+      persistCoreStateToCloud();
+      updateSidebarBadges();
+      if (typeof closeModal === "function") closeModal();
+      renderVouchersAndBundlesView();
+      if (typeof showToast === "function") showToast(`Paket "${b.name}" berhasil diperbarui!`, "success");
+    },
+
+    confirmDeleteBundle(bundleId) {
+      const st = getCoreAppState();
+      const b = (st?.comboBundles || []).find((x) => String(x.id) === String(bundleId));
+      if (!b || typeof openModal !== "function") return;
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black text-rose-500">🗑️ Hapus Paket Combo?</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <p>Yakin ingin menghapus paket <b>${escapeHtml(b.name)}</b>?</p>
+          <div class="flex justify-end gap-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.deleteBundle('${escapeHtml(b.id)}')" class="px-4 py-2 rounded-xl bg-rose-600 text-white font-extrabold cursor-pointer">Ya, Hapus</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    deleteBundle(bundleId) {
+      const st = getCoreAppState();
+      if (!st || !Array.isArray(st.comboBundles)) return;
+      st.comboBundles = st.comboBundles.filter((x) => String(x.id) !== String(bundleId));
+      persistCoreStateToCloud();
+      updateSidebarBadges();
+      if (typeof closeModal === "function") closeModal();
+      renderVouchersAndBundlesView();
+      if (typeof showToast === "function") showToast("Paket combo berhasil dihapus.", "success");
     },
 
     addBundleToPosCart(bundleId) {
       const st = getCoreAppState();
       const b = (st?.comboBundles || []).find((x) => x.id === bundleId);
       if (!b) return;
+      if (isPromoExpired(b.validUntil)) {
+        if (typeof showToast === "function") {
+          showToast(`Paket "${b.name}" sudah kadaluarsa (${formatPromoDate(b.validUntil)})!`, "warning");
+        }
+        return;
+      }
       const targetCart = typeof cart !== "undefined" ? cart : window.cart;
       if (Array.isArray(targetCart)) {
         targetCart.push({ id: b.id, name: b.name, price: b.price, qty: 1 });
@@ -3335,10 +4626,163 @@
       if (typeof showToast === "function") showToast(`Paket "${b.name}" ditambahkan ke kasir!`, "success");
     },
 
+    onOpnameProductChange() {
+      const st = getCoreAppState();
+      const prodId = document.getElementById("opname-prod-id")?.value;
+      const prod = (st?.products || []).find((p) => String(p.id) === String(prodId));
+      const infoEl = document.getElementById("opname-selected-info");
+      if (infoEl && prod) {
+        infoEl.innerHTML = `
+          <div>
+            <div class="font-black text-sm">${escapeHtml(prod.name)}</div>
+            <div class="text-[11px] text-slate-400 font-mono">Barcode/SKU: ${escapeHtml(prod.barcode || prod.sku || prod.id)}</div>
+          </div>
+          <div class="text-right">
+            <div class="text-[10px] text-slate-400 uppercase font-bold">Stok Sistem</div>
+            <div class="text-lg font-black text-cyan-500">${Number(prod.stock || 0)}</div>
+          </div>
+        `;
+      }
+      this.previewOpnameDiff();
+    },
+
+    previewOpnameDiff() {
+      const st = getCoreAppState();
+      const prodId = document.getElementById("opname-prod-id")?.value;
+      const rawActual = document.getElementById("opname-actual-qty")?.value;
+      const previewEl = document.getElementById("opname-diff-preview");
+      if (!previewEl) return;
+      if (rawActual === "" || rawActual === null || rawActual === undefined) {
+        previewEl.textContent = "";
+        return;
+      }
+      const prod = (st?.products || []).find((p) => String(p.id) === String(prodId));
+      if (!prod) return;
+      const diff = Number(rawActual) - Number(prod.stock || 0);
+      previewEl.textContent = `Selisih: ${diff > 0 ? "+" : ""}${diff}`;
+      previewEl.className = `ml-1 font-mono text-[10px] font-black ${
+        diff < 0 ? "text-rose-500" : diff > 0 ? "text-emerald-500" : "text-slate-400"
+      }`;
+    },
+
+    scanOpnameBarcode(explicitCode) {
+      const inp = document.getElementById("opname-barcode-input");
+      const keyword = String(explicitCode ?? inp?.value ?? "").trim().toLowerCase();
+      if (!keyword) return;
+
+      const st = getCoreAppState();
+      const products = st?.products || [];
+      const found =
+        products.find(
+          (p) =>
+            String(p.barcode || "").trim().toLowerCase() === keyword ||
+            String(p.sku || "").trim().toLowerCase() === keyword ||
+            String(p.id || "").trim().toLowerCase() === keyword
+        ) || products.find((p) => String(p.name || "").toLowerCase().includes(keyword));
+
+      if (!found) {
+        if (typeof showToast === "function") showToast(`Produk dengan barcode "${keyword}" tidak ditemukan.`, "warning");
+        return;
+      }
+
+      const sel = document.getElementById("opname-prod-id");
+      if (sel) sel.value = String(found.id);
+      this.onOpnameProductChange();
+      if (inp) inp.value = "";
+      const qtyInp = document.getElementById("opname-actual-qty");
+      if (qtyInp) {
+        qtyInp.value = "";
+        qtyInp.focus();
+      }
+      if (typeof showToast === "function") {
+        showToast(`Ditemukan: ${found.name} (Stok Sistem: ${Number(found.stock || 0)})`, "success");
+      }
+    },
+
+    async openOpnameCameraScanner() {
+      if (typeof openModal !== "function") return;
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        if (typeof showToast === "function") {
+          showToast("Kamera tidak didukung di browser ini. Gunakan scanner Bluetooth/USB atau ketik manual.", "warning");
+        }
+        return;
+      }
+      if (!("BarcodeDetector" in window)) {
+        if (typeof showToast === "function") {
+          showToast("Browser ini belum mendukung BarcodeDetector kamera. Gunakan Chrome Android atau scanner Bluetooth/USB.", "warning");
+        }
+        return;
+      }
+
+      openModal(
+        `
+        <div class="p-5 space-y-3 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2">
+            <h3 class="text-sm font-black">📷 Scan Barcode Produk via Kamera HP</h3>
+            <button type="button" onclick="window.fnbActions.closeOpnameCameraScanner()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <video id="opname-scanner-video" autoplay playsinline muted class="w-full h-64 rounded-2xl bg-black object-cover"></video>
+          <p class="text-[11px] text-slate-400 text-center">Arahkan kamera ke barcode produk. Stok sistem akan muncul otomatis.</p>
+        </div>
+      `,
+        "max-w-sm"
+      );
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+        fnbState._opnameStream = stream;
+        const videoEl = document.getElementById("opname-scanner-video");
+        if (!videoEl) {
+          this.closeOpnameCameraScanner();
+          return;
+        }
+        videoEl.srcObject = stream;
+        const detector = new window.BarcodeDetector({
+          formats: ["ean_13", "ean_8", "code_128", "code_39", "upc_a", "upc_e", "qr_code"]
+        });
+
+        fnbState._opnameScanTimer = setInterval(async () => {
+          const liveVideo = document.getElementById("opname-scanner-video");
+          if (!liveVideo) {
+            this.closeOpnameCameraScanner();
+            return;
+          }
+          try {
+            const barcodes = await detector.detect(liveVideo);
+            if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
+              const scannedCode = barcodes[0].rawValue;
+              this.closeOpnameCameraScanner();
+              this.scanOpnameBarcode(scannedCode);
+            }
+          } catch (e) {}
+        }, 350);
+      } catch (e) {
+        this.closeOpnameCameraScanner();
+        if (typeof showToast === "function") showToast("Izin kamera ditolak atau tidak tersedia.", "warning");
+      }
+    },
+
+    closeOpnameCameraScanner() {
+      if (fnbState._opnameScanTimer) {
+        clearInterval(fnbState._opnameScanTimer);
+        fnbState._opnameScanTimer = null;
+      }
+      if (fnbState._opnameStream) {
+        fnbState._opnameStream.getTracks().forEach((tr) => tr.stop());
+        fnbState._opnameStream = null;
+      }
+      if (typeof closeModal === "function") closeModal();
+    },
+
     submitQuickStockOpname() {
       const st = getCoreAppState();
       const prodId = document.getElementById("opname-prod-id")?.value;
-      const actualQty = Number(document.getElementById("opname-actual-qty")?.value);
+      const rawActual = document.getElementById("opname-actual-qty")?.value;
+      if (rawActual === "" || rawActual === null || rawActual === undefined) {
+        if (typeof showToast === "function") showToast("Isi jumlah stok fisik aktual terlebih dahulu!", "warning");
+        return;
+      }
+      const actualQty = Number(rawActual);
       const prod = (st?.products || []).find((p) => String(p.id) === String(prodId));
       if (!prod || isNaN(actualQty)) return;
       const systemQty = Number(prod.stock || 0);
@@ -3361,6 +4805,7 @@
       persistCoreStateToCloud();
       updateSidebarBadges();
       renderQuickStockOpnameView();
+      document.getElementById("opname-barcode-input")?.focus();
       if (typeof showToast === "function") showToast(`Stok "${prod.name}" diperbarui (Selisih: ${diff}).`, "success");
     },
 
@@ -3444,13 +4889,22 @@
       let draftModifiers = Array.isArray(prod.modifiers)
         ? prod.modifiers.map((m) => ({ name: m.name || "", price: Number(m.price || 0) }))
         : [];
+      let draftBom = Array.isArray(prod.bom)
+        ? prod.bom.map((b) => ({
+            materialId: b.materialId || b.ingredientId || b.id || "",
+            name: b.name || "",
+            qty: Number(b.qty ?? b.amount ?? 0),
+            unit: b.unit || ""
+          }))
+        : [];
+      const rawMaterials = Array.isArray(st?.rawMaterials) ? st.rawMaterials : [];
 
       openModal(
         `
         <div class="p-6 space-y-4 text-xs">
           <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
             <div>
-              <h3 class="text-base font-black">📸 Foto, Modifier, Grosir, UoM &amp; KDS</h3>
+              <h3 class="text-base font-black">📸 Foto, Modifier, Resep BOM &amp; KDS</h3>
               <p class="text-[11px] text-slate-400">${escapeHtml(prod.name)}</p>
             </div>
             <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg">✕</button>
@@ -3475,11 +4929,16 @@
               <p class="text-[10px] text-slate-400">Contoh: Less Sugar (+0), Extra Shot (+5000), Pedas Level 3 (+0)</p>
             </div>
 
-            <div class="grid grid-cols-2 gap-3 p-3 rounded-xl bg-slate-100 dark:bg-slate-800/70">
-              <div>
-                <label class="font-bold block mb-1">Grosir Min. Qty</label>
-                <input id="input-wholesale-min" type="number" value="${Number(prod.wholesaleMinQty || 0)}" placeholder="Misal: 6" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+            <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/70 space-y-2">
+              <div class="flex items-center justify-between">
+                <label class="font-bold">🥛 Resep Bahan Baku / BOM (Auto-Deduct Stok)</label>
+                <button type="button" id="btn-add-bom-row" class="px-2 py-1 rounded-lg bg-emerald-500/20 text-emerald-600 dark:text-emerald-300 text-[10px] font-extrabold cursor-pointer">
+                  + Tambah Bahan
+                </button>
               </div>
+              <div id="bom-rows-container" class="space-y-1.5"></div>
+              <p class="text-[10px] text-slate-400">Tambah daftar bahan di menu <b>Stock Opname Cepat → Bahan Baku</b> terlebih dahulu.</p>
+            </div>
               <div>
                 <label class="font-bold block mb-1">Harga Grosir (Rp)</label>
                 <input id="input-wholesale-price" type="number" value="${Number(prod.wholesalePrice || 0)}" placeholder="Misal: 9200" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
@@ -3569,10 +5028,60 @@
         };
       }
 
-      const urlInput = document.getElementById("input-menu-image-url");
-      if (urlInput) {
-        urlInput.oninput = (e) => {
-          pendingImageDataUrl = e.target.value.trim();
+      const bomContainer = document.getElementById("bom-rows-container");
+      const renderBomRows = () => {
+        if (!bomContainer) return;
+        if (!draftBom.length) {
+          bomContainer.innerHTML = `<div class="text-[10px] text-slate-400 italic">Belum ada resep BOM untuk menu ini.</div>`;
+          return;
+        }
+        bomContainer.innerHTML = draftBom
+          .map(
+            (b, idx) => `
+            <div class="flex items-center gap-2">
+              <select data-bom-mat="${idx}" class="flex-1 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
+                <option value="">-- Pilih Bahan --</option>
+                ${rawMaterials
+                  .map(
+                    (rm) =>
+                      `<option value="${escapeHtml(rm.id)}" ${String(b.materialId) === String(rm.id) ? "selected" : ""}>${escapeHtml(rm.name)} (${escapeHtml(rm.unit || "")})</option>`
+                  )
+                  .join("")}
+              </select>
+              <input type="number" step="0.01" data-bom-qty="${idx}" value="${Number(b.qty || 0)}" placeholder="Qty" class="w-20 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              <button type="button" data-bom-del="${idx}" class="px-2 py-1.5 rounded-lg bg-rose-500/15 text-rose-500 font-bold cursor-pointer">✕</button>
+            </div>
+          `
+          )
+          .join("");
+        bomContainer.querySelectorAll("[data-bom-mat]").forEach((sel) => {
+          sel.onchange = (e) => {
+            const i = Number(sel.dataset.bomMat);
+            const mat = rawMaterials.find((rm) => String(rm.id) === String(e.target.value));
+            draftBom[i].materialId = e.target.value;
+            draftBom[i].name = mat?.name || "";
+            draftBom[i].unit = mat?.unit || "";
+          };
+        });
+        bomContainer.querySelectorAll("[data-bom-qty]").forEach((inp) => {
+          inp.oninput = (e) => {
+            draftBom[Number(inp.dataset.bomQty)].qty = Number(e.target.value || 0);
+          };
+        });
+        bomContainer.querySelectorAll("[data-bom-del]").forEach((btn) => {
+          btn.onclick = () => {
+            draftBom.splice(Number(btn.dataset.bomDel), 1);
+            renderBomRows();
+          };
+        });
+      };
+      renderBomRows();
+
+      const addBomBtn = document.getElementById("btn-add-bom-row");
+      if (addBomBtn) {
+        addBomBtn.onclick = () => {
+          draftBom.push({ materialId: "", name: "", qty: 1, unit: "" });
+          renderBomRows();
         };
       }
 
@@ -3591,15 +5100,809 @@
           prod.modifiers = draftModifiers
             .map((m) => ({ name: String(m.name || "").trim(), price: Math.max(0, Number(m.price || 0)) }))
             .filter((m) => m.name.length > 0);
+          prod.bom = draftBom
+            .filter((b) => b.materialId && Number(b.qty || 0) > 0)
+            .map((b) => ({ materialId: b.materialId, name: b.name, qty: Number(b.qty), unit: b.unit }));
 
           persistCoreStateToCloud();
+          syncProductsCatalogToCloud([prod]);
           rerenderPosScreen();
           if (typeof showToast === "function") {
-            showToast(`Pengaturan "${prod.name}" (Foto, Modifier, Grosir & UoM) tersimpan!`, "success");
+            showToast(`Pengaturan "${prod.name}" (Foto, Modifier, BOM & UoM) tersimpan & disinkron ke QR!`, "success");
           }
           if (typeof closeModal === "function") closeModal();
         };
       }
+    },
+
+    // ==================== 1. SINKRON KATALOG QR MANUAL ====================
+    async syncProductsCatalogNow() {
+      if (typeof showToast === "function") showToast("Menyinkronkan katalog menu ke Supabase...", "info");
+      const res = await syncProductsCatalogToCloud();
+      if (typeof showToast === "function") {
+        if (res.ok) {
+          showToast(`✅ ${res.count} menu berhasil disinkronkan ke QR Self-Order Cloud!`, "success");
+        } else {
+          showToast(`⚠️ Gagal sinkron katalog: ${res.reason}`, "warning");
+        }
+      }
+    },
+
+    // ==================== 2. PRE-BILL, DISKON PER ITEM & CHECKER ====================
+    openPreBillModal(billId) {
+      const bill = fnbState.openBills.find((b) => b.id === billId && b.status === "OPEN");
+      if (!bill || typeof openModal !== "function") return;
+      fnbState.activePreBillId = bill.id;
+      const st = getCoreAppState();
+      const defaultTax = Number(bill.tax_pct ?? st?.config?.taxRate ?? 0);
+      const defaultSvc = Number(bill.service_pct ?? st?.config?.serviceRate ?? 0);
+      const items = bill.items_json || [];
+
+      openModal(
+        `
+        <div class="p-5 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <div>
+              <h3 class="text-base font-black">🧾 Pre-Bill, Diskon &amp; Checker — Meja ${escapeHtml(bill.table_number)}</h3>
+              <p class="text-[11px] text-slate-400">Atur diskon per item atau persen sebelum dicetak untuk tamu.</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+
+          <div class="space-y-2 max-h-56 overflow-y-auto pr-1">
+            ${items
+              .map(
+                (it, idx) => `
+              <div class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 space-y-1.5">
+                <div class="flex justify-between font-extrabold">
+                  <span>${escapeHtml(it.name)} x${Number(it.qty || 1)}</span>
+                  <span class="font-mono">${formatRupiah(Number(it.price || 0) * Number(it.qty || 1))}</span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <span class="text-[10px] text-slate-400">Diskon Item:</span>
+                  <select id="pb-item-dtype-${idx}" onchange="window.fnbActions.recalcPreBill()" class="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]">
+                    <option value="NONE" ${!it.discountType || it.discountType === "NONE" ? "selected" : ""}>Tanpa Diskon</option>
+                    <option value="PERCENT" ${it.discountType === "PERCENT" ? "selected" : ""}>Persen (%)</option>
+                    <option value="FIXED" ${it.discountType === "FIXED" ? "selected" : ""}>Nominal (Rp)</option>
+                  </select>
+                  <input id="pb-item-dval-${idx}" type="number" min="0" value="${Number(it.discountValue || 0)}" oninput="window.fnbActions.recalcPreBill()" class="w-24 px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-[11px]" />
+                </div>
+              </div>
+            `
+              )
+              .join("")}
+          </div>
+
+          <div class="grid grid-cols-2 gap-2.5 p-3 rounded-xl bg-slate-100 dark:bg-slate-800/60">
+            <div>
+              <label class="block font-bold mb-1">Diskon Total Bill</label>
+              <div class="flex gap-1.5">
+                <select id="pb-bill-dtype" onchange="window.fnbActions.recalcPreBill()" class="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
+                  <option value="NONE" ${!bill.discount_type || bill.discount_type === "NONE" ? "selected" : ""}>None</option>
+                  <option value="PERCENT" ${bill.discount_type === "PERCENT" ? "selected" : ""}>%</option>
+                  <option value="FIXED" ${bill.discount_type === "FIXED" ? "selected" : ""}>Rp</option>
+                </select>
+                <input id="pb-bill-dval" type="number" min="0" value="${Number(bill.discount_value || 0)}" oninput="window.fnbActions.recalcPreBill()" class="w-full px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-1.5">
+              <div>
+                <label class="block font-bold mb-1">Service %</label>
+                <input id="pb-svc-pct" type="number" min="0" step="0.5" value="${defaultSvc}" oninput="window.fnbActions.recalcPreBill()" class="w-full px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+              <div>
+                <label class="block font-bold mb-1">PB1/PPN %</label>
+                <input id="pb-tax-pct" type="number" min="0" step="0.5" value="${defaultTax}" oninput="window.fnbActions.recalcPreBill()" class="w-full px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+            </div>
+          </div>
+
+          <div id="pb-summary-box" class="p-3 rounded-xl bg-navy-900 text-slate-100 space-y-1 text-xs font-mono"></div>
+
+          <div class="flex flex-wrap justify-end gap-2 pt-1">
+            <button type="button" onclick="window.fnbActions.savePreBillDiscounts('${escapeHtml(bill.id)}')" class="px-3.5 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 font-extrabold cursor-pointer">💾 Simpan</button>
+            <button type="button" onclick="window.fnbActions.printKitchenChecker('${escapeHtml(bill.id)}')" class="px-3.5 py-2 rounded-xl bg-amber-500 text-navy-950 font-black cursor-pointer">🍳 Checker Dapur</button>
+            <button type="button" onclick="window.fnbActions.printPreBillReceipt('${escapeHtml(bill.id)}')" class="px-4 py-2 rounded-xl bg-emerald-600 text-white font-black cursor-pointer">🖨️ Cetak Pre-Bill</button>
+          </div>
+        </div>
+      `,
+        "max-w-lg"
+      );
+      this.recalcPreBill();
+    },
+
+    recalcPreBill() {
+      const bill = fnbState.openBills.find((b) => b.id === fnbState.activePreBillId);
+      const box = document.getElementById("pb-summary-box");
+      if (!bill || !box) return;
+      const clone = JSON.parse(JSON.stringify(bill));
+      (clone.items_json || []).forEach((it, idx) => {
+        it.discountType = document.getElementById(`pb-item-dtype-${idx}`)?.value || "NONE";
+        it.discountValue = Number(document.getElementById(`pb-item-dval-${idx}`)?.value || 0);
+      });
+      const tot = computeBillTotals(clone, {
+        discountType: document.getElementById("pb-bill-dtype")?.value || "NONE",
+        discountValue: Number(document.getElementById("pb-bill-dval")?.value || 0),
+        servicePct: Number(document.getElementById("pb-svc-pct")?.value || 0),
+        taxPct: Number(document.getElementById("pb-tax-pct")?.value || 0)
+      });
+      box.innerHTML = `
+        <div class="flex justify-between"><span>Subtotal Item:</span><span>${formatRupiah(tot.grossItems)}</span></div>
+        ${tot.totalItemDiscount > 0 ? `<div class="flex justify-between text-amber-400"><span>Diskon Per Item:</span><span>-${formatRupiah(tot.totalItemDiscount)}</span></div>` : ""}
+        ${tot.billDiscountRp > 0 ? `<div class="flex justify-between text-amber-400"><span>Diskon Total Bill:</span><span>-${formatRupiah(tot.billDiscountRp)}</span></div>` : ""}
+        ${tot.serviceRp > 0 ? `<div class="flex justify-between"><span>Service (${tot.servicePct}%):</span><span>${formatRupiah(tot.serviceRp)}</span></div>` : ""}
+        ${tot.taxRp > 0 ? `<div class="flex justify-between"><span>Pajak/PB1 (${tot.taxPct}%):</span><span>${formatRupiah(tot.taxRp)}</span></div>` : ""}
+        <div class="flex justify-between text-sm font-black text-cyan-400 border-t border-slate-700 pt-1.5 mt-1"><span>ESTIMASI TOTAL:</span><span>${formatRupiah(tot.grandTotal)}</span></div>
+      `;
+    },
+
+    savePreBillDiscounts(billId, silent = false) {
+      const bill = fnbState.openBills.find((b) => b.id === billId && b.status === "OPEN");
+      if (!bill) return null;
+      (bill.items_json || []).forEach((it, idx) => {
+        const dt = document.getElementById(`pb-item-dtype-${idx}`);
+        const dv = document.getElementById(`pb-item-dval-${idx}`);
+        if (dt) it.discountType = dt.value;
+        if (dv) it.discountValue = Math.max(0, Number(dv.value || 0));
+      });
+      bill.discount_type = document.getElementById("pb-bill-dtype")?.value || bill.discount_type || "NONE";
+      bill.discount_value = Math.max(0, Number(document.getElementById("pb-bill-dval")?.value ?? bill.discount_value ?? 0));
+      bill.service_pct = Math.max(0, Number(document.getElementById("pb-svc-pct")?.value ?? bill.service_pct ?? 0));
+      bill.tax_pct = Math.max(0, Number(document.getElementById("pb-tax-pct")?.value ?? bill.tax_pct ?? 0));
+      const tot = computeBillTotals(bill);
+      bill.subtotal = tot.grossItems;
+      bill.discount_amount = tot.totalItemDiscount + tot.billDiscountRp;
+      bill.grand_total = tot.grandTotal;
+      bill.updated_at = new Date().toISOString();
+
+      saveFnbLocalCache();
+      syncFnbToCloud(bill, null);
+      renderFnbTablesView();
+      if (!silent && typeof showToast === "function") {
+        showToast(`Diskon Pre-Bill Meja ${bill.table_number} tersimpan!`, "success");
+      }
+      return tot;
+    },
+
+    printPreBillReceipt(billId) {
+      const tot = this.savePreBillDiscounts(billId, true);
+      const bill = fnbState.openBills.find((b) => b.id === billId);
+      if (!bill || !tot) return;
+      const st = getCoreAppState();
+      const storeName = st?.config?.storeName || "Artur POS";
+      const win = window.open("", "_blank", "width=380,height=640");
+      if (!win) return;
+      win.document.write(`
+        <html><head><title>Pre-Bill Meja ${escapeHtml(bill.table_number)}</title>
+        <style>
+          body { font-family: monospace; width: 290px; margin: 0 auto; padding: 12px; font-size: 12px; color: #000; }
+          .c { text-align: center; } .b { font-weight: 800; } .hr { border-top: 1px dashed #000; margin: 8px 0; }
+          .row { display: flex; justify-content: space-between; margin: 3px 0; gap: 6px; }
+          .sm { font-size: 10px; color: #444; }
+        </style></head>
+        <body onload="setTimeout(()=>{window.print();},200)">
+          <div class="c b" style="font-size:15px;">${escapeHtml(storeName)}</div>
+          <div class="c b">*** BILL SEMENTARA ***</div>
+          <div class="c sm">Meja: ${escapeHtml(bill.table_number)} | ${new Date().toLocaleString("id-ID")}</div>
+          <div class="hr"></div>
+          ${tot.lineDetails
+            .map(
+              (d) => `
+            <div class="row"><span>${escapeHtml(d.item.name)} x${d.qty}</span><span>${formatRupiah(d.gross)}</span></div>
+            ${d.discountRp > 0 ? `<div class="row sm"><span>  Diskon item</span><span>-${formatRupiah(d.discountRp)}</span></div>` : ""}
+            ${d.item.selectedModifiersText ? `<div class="sm">  + ${escapeHtml(d.item.selectedModifiersText)}</div>` : ""}
+          `
+            )
+            .join("")}
+          <div class="hr"></div>
+          <div class="row"><span>Subtotal</span><span>${formatRupiah(tot.grossItems)}</span></div>
+          ${tot.totalItemDiscount > 0 ? `<div class="row"><span>Diskon Item</span><span>-${formatRupiah(tot.totalItemDiscount)}</span></div>` : ""}
+          ${tot.billDiscountRp > 0 ? `<div class="row"><span>Diskon Bill</span><span>-${formatRupiah(tot.billDiscountRp)}</span></div>` : ""}
+          ${tot.serviceRp > 0 ? `<div class="row"><span>Service (${tot.servicePct}%)</span><span>${formatRupiah(tot.serviceRp)}</span></div>` : ""}
+          ${tot.taxRp > 0 ? `<div class="row"><span>PB1/PPN (${tot.taxPct}%)</span><span>${formatRupiah(tot.taxRp)}</span></div>` : ""}
+          <div class="hr"></div>
+          <div class="row b" style="font-size:14px;"><span>TOTAL</span><span>${formatRupiah(tot.grandTotal)}</span></div>
+          <div class="hr"></div>
+          <div class="c sm">BUKAN BUKTI PEMBAYARAN<br/>Silakan bayar di kasir</div>
+        </body></html>
+      `);
+      win.document.close();
+    },
+
+    printKitchenChecker(billId) {
+      const bill = fnbState.openBills.find((b) => b.id === billId);
+      if (!bill) return;
+      const win = window.open("", "_blank", "width=360,height=560");
+      if (!win) return;
+      win.document.write(`
+        <html><head><title>Checker Meja ${escapeHtml(bill.table_number)}</title>
+        <style>
+          body { font-family: monospace; width: 280px; margin: 0 auto; padding: 12px; font-size: 13px; color: #000; }
+          .c { text-align: center; } .b { font-weight: 800; } .hr { border-top: 2px dashed #000; margin: 8px 0; }
+          .it { margin: 6px 0; } .mod { font-size: 11px; padding-left: 12px; }
+        </style></head>
+        <body onload="setTimeout(()=>{window.print();},200)">
+          <div class="c b" style="font-size:16px;">CHECKER DAPUR</div>
+          <div class="c b">MEJA ${escapeHtml(bill.table_number)}</div>
+          <div class="c" style="font-size:11px;">${new Date().toLocaleString("id-ID")}</div>
+          <div class="hr"></div>
+          ${(bill.items_json || [])
+            .map(
+              (it) => `
+            <div class="it">
+              <div class="b">[ ] ${Number(it.qty || 1)}x ${escapeHtml(it.name)}</div>
+              ${it.selectedModifiersText ? `<div class="mod">→ ${escapeHtml(it.selectedModifiersText)}</div>` : ""}
+              ${it.note ? `<div class="mod">Catatan: ${escapeHtml(it.note)}</div>` : ""}
+            </div>
+          `
+            )
+            .join("")}
+          <div class="hr"></div>
+          <div class="c" style="font-size:10px;">Cek kembali sebelum disajikan</div>
+        </body></html>
+      `);
+      win.document.close();
+    },
+
+    // ==================== 3. RESERVASI MEJA (STATUS BOOKED) ====================
+    openReservationModal(tableId) {
+      const tbl = fnbState.tables.find((t) => t.id === tableId);
+      if (!tbl || typeof openModal !== "function") return;
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black">📅 Reservasi Meja ${escapeHtml(tbl.table_number)}</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <div class="space-y-3">
+            <div>
+              <label class="font-bold block mb-1">Nama Tamu</label>
+              <input id="resv-name" type="text" placeholder="Contoh: Bpk. Budi" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="font-bold block mb-1">No. WhatsApp</label>
+                <input id="resv-phone" type="text" placeholder="0812..." class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+              <div>
+                <label class="font-bold block mb-1">Jumlah Tamu</label>
+                <input id="resv-pax" type="number" min="1" value="${Number(tbl.capacity || 4)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Jam Kedatangan</label>
+              <input id="resv-time" type="time" value="19:00" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Catatan (Opsional)</label>
+              <input id="resv-note" type="text" placeholder="Contoh: Ultah / Kursi bayi" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.saveTableReservation('${escapeHtml(tbl.id)}')" class="px-4 py-2 rounded-xl bg-indigo-600 text-white font-black cursor-pointer">Simpan Booking</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    saveTableReservation(tableId) {
+      const tbl = fnbState.tables.find((t) => t.id === tableId);
+      const guestName = document.getElementById("resv-name")?.value.trim();
+      if (!tbl || !guestName) {
+        if (typeof showToast === "function") showToast("Nama tamu wajib diisi!", "warning");
+        return;
+      }
+      tbl.status = "BOOKED";
+      tbl.reservation_json = {
+        guestName,
+        phone: document.getElementById("resv-phone")?.value.trim() || "",
+        pax: Math.max(1, Number(document.getElementById("resv-pax")?.value || 2)),
+        time: document.getElementById("resv-time")?.value || "",
+        note: document.getElementById("resv-note")?.value.trim() || "",
+        createdAt: new Date().toISOString()
+      };
+      tbl.updated_at = new Date().toISOString();
+      saveFnbLocalCache();
+      syncTablesToCloud([tbl]);
+      if (typeof closeModal === "function") closeModal();
+      renderFnbTablesView();
+      if (typeof showToast === "function") showToast(`Meja ${tbl.table_number} dibooking untuk ${guestName}!`, "success");
+    },
+
+    checkInReservation(tableId) {
+      const tbl = fnbState.tables.find((t) => t.id === tableId);
+      if (!tbl) return;
+      const guestName = tbl.reservation_json?.guestName || `Meja ${tbl.table_number}`;
+      tbl.reservation_json = null;
+      this.openNewBillForTable(tableId);
+      const bill = fnbState.openBills.find((b) => b.id === fnbState.activeBillIdForPos);
+      if (bill) {
+        bill.customer_name = guestName;
+        saveFnbLocalCache();
+        syncFnbToCloud(bill, null);
+      }
+    },
+
+    cancelReservation(tableId) {
+      const tbl = fnbState.tables.find((t) => t.id === tableId);
+      if (!tbl) return;
+      tbl.status = "KOSONG";
+      tbl.reservation_json = null;
+      tbl.updated_at = new Date().toISOString();
+      saveFnbLocalCache();
+      syncTablesToCloud([tbl]);
+      renderFnbTablesView();
+      if (typeof showToast === "function") showToast(`Reservasi Meja ${tbl.table_number} dibatalkan.`, "info");
+    },
+
+    // ==================== 4. SHIFT KASIR (CASH DRAWER) ====================
+    openCashShiftModal() {
+      if (typeof openModal !== "function") return;
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black">🟢 Buka Shift Kasir Baru</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <div class="space-y-3">
+            <div>
+              <label class="font-bold block mb-1">Nama Kasir Bertugas</label>
+              <input id="shift-cashier-name" type="text" placeholder="Contoh: Rina" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Modal Awal Laci (Rp)</label>
+              <input id="shift-opening-cash" type="number" min="0" value="200000" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+            </div>
+          </div>
+          <div class="flex justify-end gap-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.confirmOpenCashShift()" class="px-4 py-2 rounded-xl bg-emerald-600 text-white font-black cursor-pointer">Mulai Shift</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    confirmOpenCashShift() {
+      const cashierName = document.getElementById("shift-cashier-name")?.value.trim();
+      const openingCash = Math.max(0, Number(document.getElementById("shift-opening-cash")?.value || 0));
+      if (!cashierName) {
+        if (typeof showToast === "function") showToast("Nama kasir wajib diisi!", "warning");
+        return;
+      }
+      const st = getCoreAppState();
+      if (!st) return;
+      if (!Array.isArray(st.cashShifts)) st.cashShifts = [];
+      const newShift = {
+        id: "SHF-" + Date.now(),
+        cashierName,
+        openingCash,
+        expectedCash: openingCash,
+        actualCash: null,
+        variance: 0,
+        status: "OPEN",
+        movements: [],
+        notes: "",
+        openedAt: new Date().toISOString(),
+        closedAt: null
+      };
+      st.cashShifts.unshift(newShift);
+      persistCoreStateToCloud();
+      syncCashShiftToCloud(newShift);
+      updateSidebarBadges();
+      if (typeof closeModal === "function") closeModal();
+      renderCashShiftView();
+      if (typeof showToast === "function") showToast(`Shift dibuka untuk ${cashierName} (Modal ${formatRupiah(openingCash)}).`, "success");
+    },
+
+    openCashMovementModal(type) {
+      const isOut = type === "KAS_KELUAR";
+      if (typeof openModal !== "function") return;
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black">${isOut ? "➖ Kas Keluar Operasional" : "➕ Kas Masuk Laci"}</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <div class="space-y-3">
+            <div>
+              <label class="font-bold block mb-1">Nominal (Rp)</label>
+              <input id="mv-amount" type="number" min="1" placeholder="Contoh: 25000" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Keterangan</label>
+              <input id="mv-note" type="text" placeholder="${isOut ? "Contoh: Beli es batu / galon" : "Contoh: Tambahan uang receh"}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+          </div>
+          <div class="flex justify-end gap-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.saveCashMovement('${type}')" class="px-4 py-2 rounded-xl ${isOut ? "bg-amber-500 text-navy-950" : "bg-emerald-600 text-white"} font-black cursor-pointer">Simpan</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    saveCashMovement(type) {
+      const shift = getActiveCashShift();
+      const amount = Number(document.getElementById("mv-amount")?.value || 0);
+      const note = document.getElementById("mv-note")?.value.trim() || type;
+      if (!shift || amount <= 0) {
+        if (typeof showToast === "function") showToast("Nominal harus lebih dari 0!", "warning");
+        return;
+      }
+      if (!Array.isArray(shift.movements)) shift.movements = [];
+      shift.movements.unshift({ id: "MV-" + Date.now(), type, amount, note, date: new Date().toISOString() });
+
+      // Posting jurnal kas keluar operasional (5209 / 1101)
+      const st = getCoreAppState();
+      if (type === "KAS_KELUAR" && st && Array.isArray(st.journals)) {
+        const refId = `JRN-PETTY-${Date.now()}`;
+        st.journals.unshift({
+          id: refId,
+          ref: refId,
+          date: new Date().toISOString(),
+          description: `Kas Keluar Shift (${shift.cashierName}): ${note}`,
+          entries: [
+            { accountCode: "5209", accountName: "Beban Operasional Kas Kecil / Shift", debit: amount, credit: 0 },
+            { accountCode: "1101", accountName: "Kas Kasir / Laci Tunai", debit: 0, credit: amount }
+          ]
+        });
+      }
+
+      shift.expectedCash = computeShiftStats(shift).expectedCash;
+      persistCoreStateToCloud();
+      syncCashShiftToCloud(shift);
+      if (typeof closeModal === "function") closeModal();
+      renderCashShiftView();
+      if (typeof showToast === "function") showToast(`${type === "KAS_MASUK" ? "Kas masuk" : "Kas keluar"} ${formatRupiah(amount)} tercatat.`, "success");
+    },
+
+    openCloseCashShiftModal() {
+      const shift = getActiveCashShift();
+      if (!shift || typeof openModal !== "function") return;
+      const stats = computeShiftStats(shift);
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black text-rose-500">🔴 Tutup Shift &amp; Rekonsiliasi Kas</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 space-y-1">
+            <div class="flex justify-between"><span>Saldo Tunai Seharusnya:</span><b class="font-mono text-cyan-500">${formatRupiah(stats.expectedCash)}</b></div>
+            <div class="flex justify-between"><span>Total Non-Tunai (QRIS/EDC):</span><b class="font-mono">${formatRupiah(stats.nonCashSales)}</b></div>
+          </div>
+          <div class="space-y-2.5">
+            <div>
+              <label class="font-bold block mb-1">Uang Tunai Fisik di Laci (Rp)</label>
+              <input id="close-actual-cash" type="number" min="0" value="${stats.expectedCash}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-sm font-black" />
+            </div>
+            <div>
+              <label class="font-bold block mb-1">Catatan Tutup Shift</label>
+              <input id="close-shift-note" type="text" placeholder="Opsional..." class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+          </div>
+          <div class="flex justify-end gap-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.confirmCloseCashShift()" class="px-4 py-2 rounded-xl bg-rose-600 text-white font-black cursor-pointer">Tutup Shift Sekarang</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    confirmCloseCashShift() {
+      const shift = getActiveCashShift();
+      if (!shift) return;
+      const stats = computeShiftStats(shift);
+      const actualCash = Math.max(0, Number(document.getElementById("close-actual-cash")?.value || 0));
+      const variance = actualCash - stats.expectedCash;
+      shift.expectedCash = stats.expectedCash;
+      shift.actualCash = actualCash;
+      shift.variance = variance;
+      shift.notes = document.getElementById("close-shift-note")?.value.trim() || "";
+      shift.status = "CLOSED";
+      shift.closedAt = new Date().toISOString();
+
+      // Jurnal selisih kas bila tidak balance
+      const st = getCoreAppState();
+      if (variance !== 0 && st && Array.isArray(st.journals)) {
+        const refId = `JRN-VAR-${Date.now()}`;
+        const absVar = Math.abs(variance);
+        st.journals.unshift({
+          id: refId,
+          ref: refId,
+          date: shift.closedAt,
+          description: `Selisih Kas Tutup Shift (${shift.cashierName}): ${variance > 0 ? "+" : "-"}${formatRupiah(absVar)}`,
+          entries:
+            variance < 0
+              ? [
+                  { accountCode: "7101", accountName: "Pendapatan / Beban Selisih Kas", debit: absVar, credit: 0 },
+                  { accountCode: "1101", accountName: "Kas Kasir / Laci Tunai", debit: 0, credit: absVar }
+                ]
+              : [
+                  { accountCode: "1101", accountName: "Kas Kasir / Laci Tunai", debit: absVar, credit: 0 },
+                  { accountCode: "7101", accountName: "Pendapatan / Beban Selisih Kas", debit: 0, credit: absVar }
+                ]
+        });
+      }
+
+      persistCoreStateToCloud();
+      syncCashShiftToCloud(shift);
+      updateSidebarBadges();
+      if (typeof closeModal === "function") closeModal();
+      renderCashShiftView();
+      if (typeof showToast === "function") showToast(`Shift ${shift.cashierName} ditutup! Selisih: ${formatRupiah(variance)}`, "success");
+    },
+
+    printShiftReport(shiftId) {
+      const st = getCoreAppState();
+      const s = (st?.cashShifts || []).find((x) => x.id === shiftId);
+      if (!s) return;
+      const stats = computeShiftStats(s);
+      const storeName = st?.config?.storeName || "Artur POS";
+      const win = window.open("", "_blank", "width=380,height=640");
+      if (!win) return;
+      win.document.write(`
+        <html><head><title>Z-Report Shift ${escapeHtml(s.cashierName)}</title>
+        <style>body{font-family:monospace;width:290px;margin:0 auto;padding:12px;font-size:12px;}.c{text-align:center;}.b{font-weight:800;}.hr{border-top:1px dashed #000;margin:8px 0;}.row{display:flex;justify-content:space-between;margin:3px 0;}</style></head>
+        <body onload="setTimeout(()=>{window.print();},200)">
+          <div class="c b" style="font-size:15px;">${escapeHtml(storeName)}</div>
+          <div class="c b">LAPORAN SHIFT (Z-REPORT)</div>
+          <div class="hr"></div>
+          <div class="row"><span>Kasir</span><span>${escapeHtml(s.cashierName)}</span></div>
+          <div class="row"><span>Status</span><span>${escapeHtml(s.status)}</span></div>
+          <div class="row"><span>Mulai</span><span>${new Date(s.openedAt).toLocaleString("id-ID")}</span></div>
+          ${s.closedAt ? `<div class="row"><span>Tutup</span><span>${new Date(s.closedAt).toLocaleString("id-ID")}</span></div>` : ""}
+          <div class="hr"></div>
+          <div class="row"><span>Modal Awal</span><span>${formatRupiah(s.openingCash)}</span></div>
+          <div class="row"><span>Penjualan Tunai</span><span>${formatRupiah(stats.cashSales)}</span></div>
+          <div class="row"><span>Kas Masuk (+)</span><span>${formatRupiah(stats.cashIn)}</span></div>
+          <div class="row"><span>Kas Keluar (-)</span><span>${formatRupiah(stats.cashOut)}</span></div>
+          <div class="hr"></div>
+          <div class="row b"><span>Expected Laci</span><span>${formatRupiah(stats.expectedCash)}</span></div>
+          ${s.status === "CLOSED" ? `<div class="row b"><span>Kas Fisik</span><span>${formatRupiah(s.actualCash)}</span></div><div class="row b"><span>Selisih</span><span>${formatRupiah(s.variance)}</span></div>` : ""}
+          <div class="row"><span>Non-Tunai</span><span>${formatRupiah(stats.nonCashSales)}</span></div>
+          <div class="hr"></div>
+          <div class="c" style="font-size:10px;">ARTUR POS v${ARTUR_FNB_VERSION}</div>
+        </body></html>
+      `);
+      win.document.close();
+    },
+
+    // ==================== 5. BAHAN BAKU (BOM) & LOW STOCK ====================
+    showLowStockAlertsModal() {
+      const lows = getLowStockMaterials();
+      if (typeof openModal !== "function") return;
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black text-rose-500">⚠️ Daftar Bahan Baku Menipis (${lows.length})</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          ${
+            lows.length === 0
+              ? `<div class="p-6 text-center text-emerald-500 font-bold">Semua stok bahan baku dalam kondisi aman!</div>`
+              : `<div class="space-y-2 max-h-64 overflow-y-auto">
+                  ${lows
+                    .map(
+                      (m) => `
+                    <div class="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-center justify-between">
+                      <div>
+                        <div class="font-black">${escapeHtml(m.name)}</div>
+                        <div class="text-[11px] text-slate-400">Batas minimum: ${m.minStock} ${escapeHtml(m.unit || "")}</div>
+                      </div>
+                      <div class="font-mono font-black text-rose-500">${m.stock} ${escapeHtml(m.unit || "")}</div>
+                    </div>
+                  `
+                    )
+                    .join("")}
+                </div>`
+          }
+          <div class="flex justify-end">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">Tutup</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    openAddRawMaterialModal() {
+      if (typeof openModal !== "function") return;
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black">+ Tambah Bahan Baku (BOM)</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <div class="space-y-3">
+            <div>
+              <label class="font-bold block mb-1">Nama Bahan Baku</label>
+              <input id="rm-name" type="text" placeholder="Contoh: Biji Kopi Arabica" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="font-bold block mb-1">Satuan</label>
+                <input id="rm-unit" type="text" value="gram" placeholder="gram / ml / pcs" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+              </div>
+              <div>
+                <label class="font-bold block mb-1">HPP per Satuan (Rp)</label>
+                <input id="rm-cost" type="number" value="0" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="font-bold block mb-1">Stok Awal</label>
+                <input id="rm-stock" type="number" step="0.01" value="1000" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+              <div>
+                <label class="font-bold block mb-1">Batas Stok Menipis</label>
+                <input id="rm-min" type="number" step="0.01" value="200" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+            </div>
+          </div>
+          <div class="flex justify-end gap-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.saveRawMaterial()" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-black cursor-pointer">Simpan</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    saveRawMaterial() {
+      const name = document.getElementById("rm-name")?.value.trim();
+      if (!name) return;
+      const st = getCoreAppState();
+      if (!st) return;
+      if (!Array.isArray(st.rawMaterials)) st.rawMaterials = [];
+      const mat = {
+        id: "MAT-" + Date.now(),
+        name,
+        unit: document.getElementById("rm-unit")?.value.trim() || "gram",
+        costPerUnit: Math.max(0, Number(document.getElementById("rm-cost")?.value || 0)),
+        stock: Math.max(0, Number(document.getElementById("rm-stock")?.value || 0)),
+        minStock: Math.max(0, Number(document.getElementById("rm-min")?.value || 0))
+      };
+      st.rawMaterials.unshift(mat);
+      persistCoreStateToCloud();
+      syncRawMaterialsToCloud([mat]);
+      updateSidebarBadges();
+      if (typeof closeModal === "function") closeModal();
+      renderQuickStockOpnameView();
+      if (typeof showToast === "function") showToast(`Bahan baku "${name}" ditambahkan!`, "success");
+    },
+
+    openEditRawMaterialModal(id) {
+      const st = getCoreAppState();
+      const m = (st?.rawMaterials || []).find((x) => String(x.id) === String(id));
+      if (!m || typeof openModal !== "function") return;
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black">✏️ Edit Bahan Baku</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <div class="space-y-3">
+            <input id="edit-rm-name" type="text" value="${escapeHtml(m.name)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            <div class="grid grid-cols-2 gap-2.5">
+              <input id="edit-rm-unit" type="text" value="${escapeHtml(m.unit || "gram")}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+              <input id="edit-rm-cost" type="number" value="${Number(m.costPerUnit || 0)}" placeholder="HPP" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="text-[10px] font-bold">Stok Saat Ini</label>
+                <input id="edit-rm-stock" type="number" step="0.01" value="${Number(m.stock || 0)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+              <div>
+                <label class="text-[10px] font-bold">Batas Min.</label>
+                <input id="edit-rm-min" type="number" step="0.01" value="${Number(m.minStock || 0)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono" />
+              </div>
+            </div>
+          </div>
+          <div class="flex justify-end gap-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.saveEditedRawMaterial('${escapeHtml(m.id)}')" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-black cursor-pointer">Simpan</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    saveEditedRawMaterial(id) {
+      const st = getCoreAppState();
+      const m = (st?.rawMaterials || []).find((x) => String(x.id) === String(id));
+      if (!m) return;
+      m.name = document.getElementById("edit-rm-name")?.value.trim() || m.name;
+      m.unit = document.getElementById("edit-rm-unit")?.value.trim() || m.unit;
+      m.costPerUnit = Math.max(0, Number(document.getElementById("edit-rm-cost")?.value || 0));
+      m.stock = Math.max(0, Number(document.getElementById("edit-rm-stock")?.value || 0));
+      m.minStock = Math.max(0, Number(document.getElementById("edit-rm-min")?.value || 0));
+      persistCoreStateToCloud();
+      syncRawMaterialsToCloud([m]);
+      updateSidebarBadges();
+      if (typeof closeModal === "function") closeModal();
+      renderQuickStockOpnameView();
+      if (typeof showToast === "function") showToast(`Bahan baku "${m.name}" diperbarui!`, "success");
+    },
+
+    confirmDeleteRawMaterial(id) {
+      const st = getCoreAppState();
+      const m = (st?.rawMaterials || []).find((x) => String(x.id) === String(id));
+      if (!m || typeof openModal !== "function") return;
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <h3 class="text-base font-black text-rose-500">🗑️ Hapus Bahan Baku?</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+          <p>Yakin ingin menghapus bahan baku <b>${escapeHtml(m.name)}</b>?</p>
+          <div class="flex justify-end gap-2">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.deleteRawMaterial('${escapeHtml(m.id)}')" class="px-4 py-2 rounded-xl bg-rose-600 text-white font-extrabold cursor-pointer">Ya, Hapus</button>
+          </div>
+        </div>
+      `,
+        "max-w-sm"
+      );
+    },
+
+    deleteRawMaterial(id) {
+      const st = getCoreAppState();
+      if (!st || !Array.isArray(st.rawMaterials)) return;
+      st.rawMaterials = st.rawMaterials.filter((x) => String(x.id) !== String(id));
+      persistCoreStateToCloud();
+      updateSidebarBadges();
+      if (typeof closeModal === "function") closeModal();
+      renderQuickStockOpnameView();
+    },
+
+    // ==================== 6. ANALITIK & EXPORT CSV WASTE ====================
+    setAnalyticsPeriod(period) {
+      fnbState.activeAnalyticsPeriod = period || "MONTH";
+      renderAnalyticsAndWasteView();
+    },
+
+    exportWasteReportCsv() {
+      const { wasteLogs } = getAnalyticsFilteredData(fnbState.activeAnalyticsPeriod || "MONTH");
+      const csvCell = (val) => {
+        const s = String(val ?? "");
+        const safe = /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
+        return `"${safe.replace(/"/g, '""')}"`;
+      };
+      const rows = [
+        ["Tanggal", "Item", "Divisi", "Meja", "Qty", "HPP/Unit", "Total Kerugian", "Alasan"].map(csvCell).join(","),
+        ...wasteLogs.map((w) =>
+          [w.date, w.itemName, w.division, w.tableNumber, w.qty, w.unitCost, w.totalCost, w.reason].map(csvCell).join(",")
+        )
+      ];
+      const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `laporan-waste-${fnbState.activeAnalyticsPeriod}-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      if (typeof showToast === "function") showToast("Laporan CSV Food Waste berhasil diunduh!", "success");
     }
   };
 
@@ -3618,7 +5921,9 @@
           btnId === "nav-btn-crm_members" ||
           btnId === "nav-btn-fnb_vouchers" ||
           btnId === "nav-btn-fnb_stock_opname" ||
-          btnId === "nav-btn-fnb_attendance";
+          btnId === "nav-btn-fnb_attendance" ||
+          btnId === "nav-btn-fnb_shift" ||
+          btnId === "nav-btn-fnb_analytics";
 
         if (!isCustomAddonBtn) {
           fnbState.isAddonViewActive = false;
@@ -3628,7 +5933,7 @@
           } catch (e) {}
           document
             .querySelectorAll(
-              "#nav-btn-fnb_tables, #nav-btn-fnb_kds, #nav-btn-crm_members, #nav-btn-fnb_vouchers, #nav-btn-fnb_stock_opname, #nav-btn-fnb_attendance"
+              "#nav-btn-fnb_tables, #nav-btn-fnb_kds, #nav-btn-crm_members, #nav-btn-fnb_vouchers, #nav-btn-fnb_stock_opname, #nav-btn-fnb_attendance, #nav-btn-fnb_shift, #nav-btn-fnb_analytics"
             )
             .forEach((b) => {
               b.classList.remove("bg-cyanbrand-500", "text-navy-950", "font-black");
@@ -3641,7 +5946,16 @@
     if (typeof window.switchModule === "function" && !window.switchModule._fnbTabSyncHooked) {
       const origSwitchModule = window.switchModule;
       window.switchModule = function (moduleName) {
-        const customIds = ["fnb_tables", "fnb_kds", "crm_members", "fnb_vouchers", "fnb_stock_opname", "fnb_attendance"];
+        const customIds = [
+          "fnb_tables",
+          "fnb_kds",
+          "crm_members",
+          "fnb_vouchers",
+          "fnb_stock_opname",
+          "fnb_attendance",
+          "fnb_shift",
+          "fnb_analytics"
+        ];
         if (moduleName && !customIds.includes(moduleName)) {
           fnbState.isAddonViewActive = false;
           window.currentTab = moduleName;
@@ -3650,7 +5964,7 @@
           } catch (e) {}
           document
             .querySelectorAll(
-              "#nav-btn-fnb_tables, #nav-btn-fnb_kds, #nav-btn-crm_members, #nav-btn-fnb_vouchers, #nav-btn-fnb_stock_opname, #nav-btn-fnb_attendance"
+              "#nav-btn-fnb_tables, #nav-btn-fnb_kds, #nav-btn-crm_members, #nav-btn-fnb_vouchers, #nav-btn-fnb_stock_opname, #nav-btn-fnb_attendance, #nav-btn-fnb_shift, #nav-btn-fnb_analytics"
             )
             .forEach((b) => {
               b.classList.remove("bg-cyanbrand-500", "text-navy-950", "font-black");
@@ -3668,60 +5982,85 @@
         const prevTxCount = (st?.transactions || []).length;
         const paidBillId = fnbState.activeBillIdForPos;
         const hasSplitCtx = Boolean(fnbState.splitPartialContext);
+        let handled = false;
 
-        const res = origCheckout.apply(this, arguments);
-
-        setTimeout(() => {
+        const handlePostCheckout = () => {
+          if (handled) return true;
           const updatedSt = getCoreAppState();
           const newTx = (updatedSt?.transactions || [])[0];
-          if (newTx && (updatedSt?.transactions || []).length > prevTxCount) {
-            const loyaltyResult = processMemberLoyaltyOnCheckout(newTx);
-            postFnbAccountingJournal(newTx);
+          if (!newTx || (updatedSt?.transactions || []).length <= prevTxCount) return false;
+          handled = true;
 
-            const currentMode = getActiveBusinessMode();
-            if (!paidBillId && !hasSplitCtx && (currentMode === "HYBRID" || currentMode === "FNB")) {
-              const fnbOnlyItems = (newTx.items || []).filter((it) => resolveProductDivision(it) === "FNB");
-              if (fnbOnlyItems.length > 0) {
-                const now = new Date().toISOString();
-                const tenantId = getFnbTenantId();
-                const counterTickets = createMultiStationKdsTickets({
-                  tenantId,
-                  billId: newTx.id,
-                  tableNumber: newTx.invoice || "COUNTER",
-                  orderType: currentMode === "HYBRID" ? "HYBRID_COUNTER" : "TAKE_AWAY",
-                  items: fnbOnlyItems,
-                  notes: `Antrean Kasir: ${newTx.customerName || "Tamu"}`,
-                  now
-                });
-                if (counterTickets.length > 0) {
-                  counterTickets.forEach((tkt) => fnbState.kdsOrders.unshift(tkt));
-                  saveFnbLocalCache();
-                  const sb = getSupaClient();
-                  if (sb) {
-                    sb.from("artur_kds_orders").upsert(counterTickets, { onConflict: "id" }).then(() => {}).catch(() => {});
-                  }
-                  playFnbNotificationBell("ORDER");
-                  if (typeof showToast === "function") {
-                    showToast(`${fnbOnlyItems.length} item F&B otomatis dikirim ke KDS Barista/Dapur!`, "info");
-                  }
+          const loyaltyResult = processMemberLoyaltyOnCheckout(newTx);
+          postFnbAccountingJournal(newTx);
+
+          // Auto-deduct BOM untuk transaksi kasir langsung (bukan dari Open Bill yg sudah terpotong saat simpan meja)
+          if (!paidBillId && !hasSplitCtx) {
+            deductBomIngredientsForItems(newTx.items || [], `Kasir ${newTx.invoice || ""}`);
+          }
+          // Sinkron stok produk terbaru ke artur_products untuk QR menu
+          if (Date.now() - fnbState.lastCatalogSyncAt > 5000) {
+            syncProductsCatalogToCloud();
+          }
+
+          const currentMode = getActiveBusinessMode();
+          if (!paidBillId && !hasSplitCtx && (currentMode === "HYBRID" || currentMode === "FNB")) {
+            const fnbOnlyItems = (newTx.items || []).filter((it) => resolveProductDivision(it) === "FNB");
+            if (fnbOnlyItems.length > 0) {
+              const now = new Date().toISOString();
+              const tenantId = getFnbTenantId();
+              const counterTickets = createMultiStationKdsTickets({
+                tenantId,
+                billId: newTx.id,
+                tableNumber: newTx.invoice || "COUNTER",
+                orderType: currentMode === "HYBRID" ? "HYBRID_COUNTER" : "TAKE_AWAY",
+                items: fnbOnlyItems,
+                notes: `Antrean Kasir: ${newTx.customerName || "Tamu"}`,
+                now
+              });
+              if (counterTickets.length > 0) {
+                counterTickets.forEach((tkt) => fnbState.kdsOrders.unshift(tkt));
+                saveFnbLocalCache();
+                const sb = getSupaClient();
+                if (sb) {
+                  sb.from("artur_kds_orders").upsert(counterTickets, { onConflict: "id" }).then(() => {}).catch(() => {});
+                }
+                playFnbNotificationBell("ORDER");
+                if (typeof showToast === "function") {
+                  showToast(`${fnbOnlyItems.length} item F&B otomatis dikirim ke KDS Barista/Dapur!`, "info");
                 }
               }
             }
-
-            if (hasSplitCtx) {
-              finalizePartialSplitBillPayment();
-            } else if (paidBillId) {
-              finalizePaidOpenBill(paidBillId);
-            }
-
-            showWhatsAppReceiptQuickModal(
-              newTx,
-              loyaltyResult.memberObj,
-              loyaltyResult.earnedPts,
-              loyaltyResult.usedPts
-            );
           }
-        }, 120);
+
+          if (hasSplitCtx) {
+            finalizePartialSplitBillPayment();
+          } else if (paidBillId) {
+            finalizePaidOpenBill(paidBillId);
+          }
+
+          showWhatsAppReceiptQuickModal(
+            newTx,
+            loyaltyResult.memberObj,
+            loyaltyResult.earnedPts,
+            loyaltyResult.usedPts
+          );
+          return true;
+        };
+
+        const res = origCheckout.apply(this, arguments);
+
+        Promise.resolve(res).finally(() => {
+          if (handlePostCheckout()) return;
+          // Retry hingga ~3 detik bila core checkout menyimpan transaksi secara async
+          let tries = 0;
+          const retryTimer = setInterval(() => {
+            tries += 1;
+            if (handlePostCheckout() || tries >= 15) {
+              clearInterval(retryTimer);
+            }
+          }, 200);
+        });
 
         return res;
       };
@@ -3752,23 +6091,24 @@
   function startFnbBackgroundPolling() {
     if (fnbState.pollingInterval) clearInterval(fnbState.pollingInterval);
     fnbState.pollingInterval = setInterval(() => {
+      fnbState.pollTickCount += 1;
+      hookCorePosFunctions();
       checkFnbTenantChangeAndResync();
       pullFnbFromCloud();
       updateSidebarBadges();
+      // Sinkronisasi ringan katalog produk tiap ~60 detik agar HP tamu QR selalu up-to-date
+      if (fnbState.pollTickCount % 15 === 0) {
+        syncProductsCatalogToCloud();
+      }
     }, 4000);
   }
 
   function initArturFnbModule() {
     if (fnbState.initialized) return;
     fnbState.initialized = true;
-
-    const params = new URLSearchParams(window.location.search);
-    if (params.get("qr_table")) {
-      launchCustomerQrOrderScreen();
-      return;
-    }
-
-    fnbState.activeTenantId = getFnbTenantId();
+    try {
+      console.info(`[ARTUR POS F&B Addons] Loaded v${ARTUR_FNB_VERSION} (${ARTUR_FNB_BUILD_DATE})`);
+    } catch (e) {}
     loadFnbLocalCache();
     ensureFnbAccountingCoa();
     ensureCrmLoyaltyStore();
@@ -3784,6 +6124,7 @@
     pullFnbFromCloud().then(() => {
       seedDefaultTablesIfEmpty();
       updateSidebarBadges();
+      syncProductsCatalogToCloud();
       checkLicenseExpiryPopup(false);
     });
 
