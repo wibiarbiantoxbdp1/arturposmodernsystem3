@@ -6718,3 +6718,235 @@ cursor-pointer">
     setTimeout(initArturFnbModule, 250);
   }
 })();
+// =========================================================================
+// ADDON ARTUR POS: DOWNLOAD/INSTALL APP (ANTI GAGAL) + AUTO-LOGOUT IDLE
+// Tempelkan kode ini di bagian paling bawah file pos-fnb-addons.js Anda
+// =========================================================================
+
+(function () {
+  let deferredInstallPrompt = null;
+  let autoLogoutTimerId = null;
+  let lastUserActivityTs = Date.now();
+  let autoLogoutWarned = false;
+
+  // Tangkap event install PWA resmi dari browser (Chrome/Edge/Android)
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+  });
+
+  function getLogoSrc() {
+    if (typeof appState !== "undefined" && appState?.config?.customLogoUrl) {
+      return appState.config.customLogoUrl;
+    }
+    return "./logo-artur-pos.png";
+  }
+
+  // Helper: Cek apakah URL adalah link asli (bukan placeholder ./artur-pos.apk)
+  function isRealDownloadUrl(url) {
+    const clean = String(url || "").trim();
+    if (!clean) return false;
+    if (clean === "./artur-pos.apk" || clean === "./artur-pos-setup.exe") return false;
+    return clean.startsWith("http://") || clean.startsWith("https://");
+  }
+
+  // Download file shortcut/launcher HTML mandiri agar tidak pernah "Download Gagal"
+  window.downloadArturLauncher = function () {
+    const appUrl = window.location.href.split("?")[0].split("#")[0];
+    const storeName = (typeof appState !== "undefined" && appState?.config?.storeName) || "Artur POS";
+    const launcherHtml = `<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <title>${storeName} - Launcher</title>
+  <meta http-equiv="refresh" content="0; url=${appUrl}">
+  <style>
+    body { font-family: sans-serif; background: #0B132B; color: #fff; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; text-align: center; }
+    a { color: #00D2FF; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <div>
+    <h2>Membuka ${storeName}...</h2>
+    <p>Jika tidak terbuka otomatis, <a href="${appUrl}">klik di sini untuk membuka Artur POS</a>.</p>
+  </div>
+</body>
+</html>`;
+
+    const blob = new Blob([launcherHtml], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "Artur-POS-Launcher.html";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    if (typeof showToast === "function") {
+      showToast("File shortcut Artur-POS-Launcher.html berhasil diunduh!", "success");
+    }
+  };
+
+  // Trigger Install PWA ke layar utama HP / Desktop
+  window.triggerPwaInstall = async function () {
+    if (deferredInstallPrompt) {
+      deferredInstallPrompt.prompt();
+      const choice = await deferredInstallPrompt.userChoice;
+      if (choice.outcome === "accepted" && typeof showToast === "function") {
+        showToast("Aplikasi Artur POS berhasil di-install ke perangkat!", "success");
+      }
+      deferredInstallPrompt = null;
+    } else {
+      const msg = "Buka di Chrome/Edge lalu ketuk menu titik tiga (⋮) → pilih 'Install app' atau 'Tambahkan ke layar utama'.";
+      if (typeof showToast === "function") showToast(msg, "info");
+    }
+  };
+
+  // Override Modal Download agar bebas dari error "Download Gagal"
+  window.openDownloadAppModal = function () {
+    const cfg = (typeof appState !== "undefined" && appState?.config) || {};
+    const apkUrl = String(cfg.apkDownloadUrl || "").trim();
+    const exeUrl = String(cfg.exeDownloadUrl || "").trim();
+    const hasRealApk = isRealDownloadUrl(apkUrl);
+    const hasRealExe = isRealDownloadUrl(exeUrl);
+    const logoSrc = getLogoSrc();
+
+    const apkSection = hasRealApk
+      ? `<a href="${apkUrl}" target="_blank" rel="noopener noreferrer" class="p-4 rounded-2xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 hover:border-emerald-400 transition flex flex-col justify-between gap-3">
+          <div class="flex items-center gap-2.5">
+            <div class="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+              <i data-lucide="smartphone" class="w-5 h-5"></i>
+            </div>
+            <div>
+              <div class="font-extrabold text-sm text-emerald-800 dark:text-emerald-300">Android (APK)</div>
+              <div class="text-[10px] text-slate-500">Installer eksternal aktif</div>
+            </div>
+          </div>
+          <div class="w-full py-2 rounded-xl bg-emerald-600 text-white font-extrabold text-center">Download APK</div>
+        </a>`
+      : `<button type="button" onclick="triggerPwaInstall()" class="text-left p-4 rounded-2xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 hover:border-emerald-400 transition flex flex-col justify-between gap-3">
+          <div class="flex items-center gap-2.5">
+            <div class="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+              <i data-lucide="smartphone" class="w-5 h-5"></i>
+            </div>
+            <div>
+              <div class="font-extrabold text-sm text-emerald-800 dark:text-emerald-300">Install di HP (PWA)</div>
+              <div class="text-[10px] text-slate-500">Tanpa file APK, langsung terpasang</div>
+            </div>
+          </div>
+          <div class="w-full py-2 rounded-xl bg-emerald-600 text-white font-extrabold text-center">Install ke Layar Utama</div>
+        </button>`;
+
+    const exeSection = hasRealExe
+      ? `<a href="${exeUrl}" target="_blank" rel="noopener noreferrer" class="p-4 rounded-2xl border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/30 hover:border-sky-400 transition flex flex-col justify-between gap-3">
+          <div class="flex items-center gap-2.5">
+            <div class="w-10 h-10 rounded-xl bg-navy-900 text-cyanbrand-400 flex items-center justify-center shrink-0">
+              <i data-lucide="monitor" class="w-5 h-5"></i>
+            </div>
+            <div>
+              <div class="font-extrabold text-sm text-brand-700 dark:text-cyanbrand-400">Windows (.exe)</div>
+              <div class="text-[10px] text-slate-500">Installer eksternal aktif</div>
+            </div>
+          </div>
+          <div class="w-full py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold text-center">Download Desktop</div>
+        </a>`
+      : `<button type="button" onclick="downloadArturLauncher()" class="text-left p-4 rounded-2xl border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/30 hover:border-sky-400 transition flex flex-col justify-between gap-3">
+          <div class="flex items-center gap-2.5">
+            <div class="w-10 h-10 rounded-xl bg-navy-900 text-cyanbrand-400 flex items-center justify-center shrink-0">
+              <i data-lucide="monitor" class="w-5 h-5"></i>
+            </div>
+            <div>
+              <div class="font-extrabold text-sm text-brand-700 dark:text-cyanbrand-400">Shortcut Desktop</div>
+              <div class="text-[10px] text-slate-500">File launcher ringan (.html)</div>
+            </div>
+          </div>
+          <div class="w-full py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold text-center">Download Launcher</div>
+        </button>`;
+
+    if (typeof openModal === "function") {
+      openModal(`
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-start justify-between gap-3">
+            <div class="flex items-center gap-3.5">
+              <div class="w-14 h-14 rounded-2xl bg-white p-1.5 shadow border border-slate-200 flex items-center justify-center overflow-hidden shrink-0">
+                <img src="${logoSrc}" alt="Logo Artur POS" onerror="this.style.display='none';" class="w-full h-full object-contain rounded-xl" />
+              </div>
+              <div>
+                <span class="px-2 py-0.5 rounded bg-cyanbrand-500/20 text-brand-700 dark:text-cyanbrand-400 text-[10px] font-black uppercase">INSTALLER & LAUNCHER</span>
+                <h3 class="text-base font-black mt-0.5">Pasang Aplikasi <span class="text-brand-600 dark:text-cyanbrand-400">Artur POS</span></h3>
+                <p class="text-[11px] text-slate-400">Pilih install langsung (PWA) atau unduh shortcut desktop.</p>
+              </div>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"><i data-lucide="x" class="w-5 h-5"></i></button>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            ${apkSection}
+            ${exeSection}
+          </div>
+
+          <p class="text-[10px] text-slate-400 text-center leading-relaxed">
+            Punya file APK/EXE sendiri? Upload ke Google Drive atau GitHub Releases, lalu tempel link-nya di menu <strong>Pengaturan → Keamanan Auto-Logout & Download Aplikasi</strong>.
+          </p>
+        </div>
+      `, "max-w-lg");
+    }
+  };
+
+  // =========================================================================
+  // AUTO-LOGOUT OTOMATIS (IDLE TIMEOUT)
+  // =========================================================================
+  function getAutoLogoutMinutes() {
+    const m = Number((typeof appState !== "undefined" && appState?.config?.autoLogoutMinutes) ?? 15);
+    return isNaN(m) || m < 0 ? 0 : m;
+  }
+
+  window.resetAutoLogoutTimer = function () {
+    lastUserActivityTs = Date.now();
+    autoLogoutWarned = false;
+  };
+
+  window.startAutoLogoutWatcher = function () {
+    if (autoLogoutTimerId) clearInterval(autoLogoutTimerId);
+    const events = ["mousemove", "mousedown", "keydown", "touchstart", "scroll", "click"];
+    events.forEach((evt) => {
+      window.removeEventListener(evt, window.resetAutoLogoutTimer);
+      window.addEventListener(evt, window.resetAutoLogoutTimer, { passive: true });
+    });
+
+    window.resetAutoLogoutTimer();
+    autoLogoutTimerId = setInterval(() => {
+      if (typeof currentUser === "undefined" || !currentUser) return;
+      const limitMin = getAutoLogoutMinutes();
+      if (limitMin <= 0) return;
+
+      const limitMs = limitMin * 60 * 1000;
+      const elapsedMs = Date.now() - lastUserActivityTs;
+      const remainingSec = Math.max(0, Math.ceil((limitMs - elapsedMs) / 1000));
+
+      const badge = document.getElementById("auto-logout-countdown");
+      if (badge) {
+        const m = Math.floor(remainingSec / 60);
+        const s = remainingSec % 60;
+        badge.textContent = `Auto: ${m}:${String(s).padStart(2, "0")}`;
+      }
+
+      if (remainingSec <= 30 && remainingSec > 0 && !autoLogoutWarned) {
+        autoLogoutWarned = true;
+        if (typeof showToast === "function") {
+          showToast(`Sesi tidak aktif! Akan logout otomatis dalam ${remainingSec} detik.`, "warning");
+        }
+      }
+
+      if (elapsedMs >= limitMs) {
+        if (typeof showToast === "function") {
+          showToast(`Logout otomatis karena tidak ada aktivitas selama ${limitMin} menit.`, "warning");
+        }
+        if (typeof handleLogout === "function") handleLogout();
+      }
+    }, 1000);
+  };
+
+  // Aktifkan otomatis saat addon dimuat
+  window.startAutoLogoutWatcher();
+})();
