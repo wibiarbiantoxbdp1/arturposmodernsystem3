@@ -12,16 +12,20 @@
  *  8. Reservasi Meja (Status BOOKED + Check-In & Link WhatsApp)
  *  9. Analitik Jam Ramai (Peak Hour), Menu Paling Menguntungkan & Laporan Waste
  * 10. Full Cleanup Merge Error: Jurnal Hybrid, QR Self-Order, Absensi & Stock Opname
+ * 11. Unduh Aplikasi (APK / WebAPK PWA), Setup Auto-Logout (Anti-Logout Refresh) & Tombol Refresh
  * ============================================================================ */
 
 (function () {
   "use strict";
 
-  const ARTUR_FNB_VERSION = "22.12.2026.3.02";
-  const ARTUR_FNB_BUILD_DATE = "2026-12-22";
+  const ARTUR_FNB_VERSION = "23.12.2026.3.03";
+  const ARTUR_FNB_BUILD_DATE = "2026-12-23";
   window.ARTUR_FNB_VERSION = ARTUR_FNB_VERSION;
 
   const FNB_CACHE_PREFIX = "ARTUR_FNB_CACHE_V2_";
+  const AUTOLOGOUT_CFG_KEY = "ARTUR_POS_AUTOLOGOUT_CFG_V1";
+  const SESSION_SNAP_KEY = "ARTUR_POS_SESSION_SNAP_V1";
+  const EXPLICIT_LOGOUT_KEY = "ARTUR_POS_EXPLICIT_LOGOUT_V1";
   const DEFAULT_SUPA_URL = "https://hzhvldpfzivjkkffzayl.supabase.co";
   const DEFAULT_SUPA_KEY =
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imh6aHZsZHBmeml2amtrZmZ6YXlsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzYzNzM0ODIsImV4cCI6MjA5MTk0OTQ4Mn0.3R0s6s91X7V-9k-3N7lW0p_f2j5k_p9q3m6z8x2w4v0";
@@ -71,7 +75,17 @@
     catalogSyncDirty: false,
     lastCatalogSyncAt: 0,
     _opnameStream: null,
-    _opnameScanTimer: null
+    _opnameScanTimer: null,
+    deferredInstallPrompt: null,
+    autoLogoutInterval: null,
+    autoLogoutWarnInterval: null,
+    autoLogoutWarnActive: false,
+    autoLogoutListenersAttached: false,
+    isLoggingOutExplicitly: false,
+    lastActivityWriteMs: 0,
+    restoredSessionOnThisLoad: false,
+    isRefreshing: false,
+    lastRefreshedAt: null
   };
 
   // ==========================================================================
@@ -572,6 +586,582 @@
         }">${m.label}</button>`;
       })
       .join("");
+  }
+
+  // ==========================================================================
+  // 2A-1. UTILITY HEADER BAR (REFRESH, SETUP AUTO-LOGOUT, UNDUH APK)
+  // ==========================================================================
+  function isSafeHttpUrl(raw) {
+    const val = String(raw || "").trim();
+    if (!val) return false;
+    if (val.startsWith("/")) return true;
+    try {
+      const parsed = new URL(val);
+      return parsed.protocol === "https:" || parsed.protocol === "http:";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function getAutoLogoutBadgeText() {
+    const cfg = getAutoLogoutConfig();
+    if (!cfg.enabled || cfg.timeoutMinutes <= 0) return "OFF";
+    return `${cfg.timeoutMinutes}m`;
+  }
+
+  function injectHeaderUtilityControls() {
+    const header = document.querySelector("header");
+    if (!header) return;
+
+    let bar = document.getElementById("artur-header-utility-bar");
+    if (!bar) {
+      bar = document.createElement("div");
+      bar.id = "artur-header-utility-bar";
+      bar.className = "flex items-center gap-1.5 ml-auto shrink-0";
+
+      const rightControls =
+        header.querySelector(".flex.items-center.gap-2, .flex.items-center.gap-3") || header.lastElementChild;
+      if (rightControls && rightControls.parentNode === header && rightControls.id !== "artur-hybrid-mode-switcher") {
+        header.insertBefore(bar, rightControls);
+      } else {
+        header.appendChild(bar);
+      }
+    }
+
+    const badgeTxt = getAutoLogoutBadgeText();
+    const lastRefTitle = fnbState.lastRefreshedAt
+      ? `Terakhir refresh: ${new Date(fnbState.lastRefreshedAt).toLocaleTimeString("id-ID")}`
+      : "Refresh tampilan, perubahan & transaksi";
+
+    bar.innerHTML = `
+      <button type="button" id="artur-btn-refresh" onclick="window.fnbActions.refreshAppAndData()" title="${escapeHtml(lastRefTitle)}" class="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-[11px] font-extrabold flex items-center gap-1.5 cursor-pointer transition">
+        <span id="artur-btn-refresh-icon" class="inline-block">🔄</span>
+        <span class="hidden sm:inline">Refresh</span>
+      </button>
+      <button type="button" id="artur-btn-autologout" onclick="window.fnbActions.openAutoLogoutSetupModal()" title="Setup Logout Otomatis" class="px-2.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-600 dark:text-amber-300 text-[11px] font-extrabold flex items-center gap-1 cursor-pointer transition">
+        <span>⏱️</span>
+        <span class="hidden md:inline">Auto-Logout</span>
+        <span id="artur-btn-autologout-label" class="px-1.5 py-0.5 rounded-md bg-amber-500/20 font-mono text-[10px] font-black">${escapeHtml(badgeTxt)}</span>
+      </button>
+      <button type="button" id="artur-btn-download-app" onclick="window.fnbActions.openDownloadAppModal()" title="Unduh Sekarang (Aplikasi / APK)" class="px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-slate-950 text-[11px] font-black flex items-center gap-1.5 shadow cursor-pointer transition">
+        <span>📲</span>
+        <span class="hidden sm:inline">Unduh APK</span>
+      </button>
+    `;
+  }
+
+  // ==========================================================================
+  // 2A-2. UNDUH APLIKASI (APK) & INSTALL PWA / WEBAPK
+  // ==========================================================================
+  function isStandaloneApp() {
+    try {
+      return (
+        window.matchMedia("(display-mode: standalone)").matches ||
+        window.navigator.standalone === true
+      );
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function ensureDynamicWebManifest() {
+    try {
+      const st = getCoreAppState();
+      const storeName = st?.config?.storeName || "ARTUR POS";
+      const head = document.head || document.getElementsByTagName("head")[0];
+      if (!head) return;
+
+      if (!document.querySelector('meta[name="theme-color"]')) {
+        const metaTheme = document.createElement("meta");
+        metaTheme.name = "theme-color";
+        metaTheme.content = "#06b6d4";
+        head.appendChild(metaTheme);
+      }
+      if (!document.querySelector('meta[name="mobile-web-app-capable"]')) {
+        const metaMob = document.createElement("meta");
+        metaMob.name = "mobile-web-app-capable";
+        metaMob.content = "yes";
+        head.appendChild(metaMob);
+      }
+      if (!document.querySelector('meta[name="apple-mobile-web-app-capable"]')) {
+        const metaIos = document.createElement("meta");
+        metaIos.name = "apple-mobile-web-app-capable";
+        metaIos.content = "yes";
+        head.appendChild(metaIos);
+      }
+      if (!document.querySelector('link[rel="manifest"]')) {
+        const iconSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="96" fill="#0f172a"/><text x="50%" y="56%" font-size="220" font-family="Arial,sans-serif" font-weight="900" fill="#22d3ee" text-anchor="middle" dominant-baseline="middle">AP</text></svg>`;
+        const iconUri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(iconSvg);
+        const startUrl = window.location.origin + window.location.pathname;
+        const manifestObj = {
+          name: `${storeName} — ARTUR POS`,
+          short_name: "ARTUR POS",
+          description: "Aplikasi Kasir POS, F&B, KDS & Inventori",
+          start_url: startUrl,
+          scope: window.location.origin + "/",
+          display: "standalone",
+          orientation: "any",
+          background_color: "#0f172a",
+          theme_color: "#06b6d4",
+          icons: [
+            { src: iconUri, sizes: "192x192", type: "image/svg+xml", purpose: "any maskable" },
+            { src: iconUri, sizes: "512x512", type: "image/svg+xml", purpose: "any maskable" }
+          ]
+        };
+        const blob = new Blob([JSON.stringify(manifestObj)], { type: "application/manifest+json" });
+        const link = document.createElement("link");
+        link.rel = "manifest";
+        link.id = "artur-dynamic-manifest";
+        link.href = URL.createObjectURL(blob);
+        head.appendChild(link);
+      }
+    } catch (e) {}
+  }
+
+  function setupPwaInstallListener() {
+    window.addEventListener("beforeinstallprompt", (e) => {
+      e.preventDefault();
+      fnbState.deferredInstallPrompt = e;
+      injectHeaderUtilityControls();
+    });
+    window.addEventListener("appinstalled", () => {
+      fnbState.deferredInstallPrompt = null;
+      if (typeof showToast === "function") {
+        showToast("🎉 Aplikasi ARTUR POS berhasil terpasang di perangkat Anda!", "success");
+      }
+      injectHeaderUtilityControls();
+    });
+  }
+
+  // ==========================================================================
+  // 2A-3. SETUP AUTO-LOGOUT & ANTI-LOGOUT SAAT REFRESH BROWSER
+  // ==========================================================================
+  function getAutoLogoutConfig() {
+    const st = getCoreAppState();
+    let cfg = st?.config?.autoLogoutConfig || null;
+    if (!cfg) {
+      try {
+        const raw = localStorage.getItem(AUTOLOGOUT_CFG_KEY);
+        if (raw) cfg = JSON.parse(raw);
+      } catch (e) {}
+    }
+    const enabled = cfg && typeof cfg.enabled === "boolean" ? cfg.enabled : true;
+    const rawMin = Number(cfg?.timeoutMinutes ?? 30);
+    const timeoutMinutes = Number.isFinite(rawMin) && rawMin >= 0 ? Math.min(1440, Math.round(rawMin)) : 30;
+    return { enabled, timeoutMinutes };
+  }
+
+  function saveAutoLogoutConfigData(cfg) {
+    const clean = {
+      enabled: Boolean(cfg.enabled) && Number(cfg.timeoutMinutes) > 0,
+      timeoutMinutes: Math.max(0, Math.min(1440, Math.round(Number(cfg.timeoutMinutes || 0))))
+    };
+    try {
+      localStorage.setItem(AUTOLOGOUT_CFG_KEY, JSON.stringify(clean));
+    } catch (e) {}
+    const st = getCoreAppState();
+    if (st) {
+      if (!st.config) st.config = {};
+      st.config.autoLogoutConfig = clean;
+      persistCoreStateToCloud();
+    }
+    updateSidebarBadges();
+    injectHeaderUtilityControls();
+    return clean;
+  }
+
+  function sanitizeUserForSnapshot(user) {
+    if (!user || typeof user !== "object") return null;
+    const copy = {};
+    const skipKeys = new Set(["password", "pin", "passcode", "passwordHash", "secret"]);
+    Object.keys(user).forEach((k) => {
+      if (skipKeys.has(k)) return;
+      const val = user[k];
+      if (val === null || ["string", "number", "boolean"].includes(typeof val) || Array.isArray(val)) {
+        copy[k] = val;
+      }
+    });
+    return Object.keys(copy).length > 0 ? copy : null;
+  }
+
+  function findLoginOverlayElement() {
+    return (
+      document.getElementById("login-screen") ||
+      document.getElementById("login-overlay") ||
+      document.getElementById("auth-screen") ||
+      document.getElementById("auth-overlay") ||
+      document.getElementById("pin-login-screen")
+    );
+  }
+
+  function isElementVisible(el) {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || 1) > 0;
+  }
+
+  function detectActiveLoggedInUser() {
+    const st = getCoreAppState();
+    try {
+      if (typeof currentUser !== "undefined" && currentUser) return currentUser;
+    } catch (e) {}
+    if (window.currentUser) return window.currentUser;
+    if (window.loggedInUser) return window.loggedInUser;
+    if (window.activeUser) return window.activeUser;
+    if (st?.currentUser) return st.currentUser;
+    if (st?.activeUser) return st.activeUser;
+    if (st?.auth?.user) return st.auth.user;
+    return null;
+  }
+
+  function isUserCurrentlyLoggedIn() {
+    if (detectActiveLoggedInUser()) return true;
+    const loginEl = findLoginOverlayElement();
+    if (loginEl && isElementVisible(loginEl)) return false;
+    const nav = document.getElementById("sidebar-nav");
+    return Boolean(nav && isElementVisible(nav));
+  }
+
+  function readSessionSnapshot() {
+    try {
+      const raw = localStorage.getItem(SESSION_SNAP_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function captureActiveUserSessionSafely(touchActivity = false) {
+    if (fnbState.isLoggingOutExplicitly) return;
+    try {
+      if (localStorage.getItem(EXPLICIT_LOGOUT_KEY) === "1") return;
+    } catch (e) {}
+    if (!isUserCurrentlyLoggedIn()) return;
+
+    const existing = readSessionSnapshot() || {};
+    const userObj = detectActiveLoggedInUser();
+    const sessionEntries = {};
+    try {
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const key = sessionStorage.key(i);
+        if (!key) continue;
+        const val = sessionStorage.getItem(key);
+        if (typeof val === "string" && val.length <= 20000) {
+          sessionEntries[key] = val;
+        }
+      }
+    } catch (e) {}
+
+    const nowMs = Date.now();
+    const snap = {
+      user: sanitizeUserForSnapshot(userObj) || existing.user || null,
+      sessionEntries: Object.keys(sessionEntries).length > 0 ? sessionEntries : existing.sessionEntries || {},
+      savedAt: nowMs,
+      lastActivityAt: touchActivity ? nowMs : Number(existing.lastActivityAt || nowMs)
+    };
+    try {
+      localStorage.setItem(SESSION_SNAP_KEY, JSON.stringify(snap));
+    } catch (e) {}
+  }
+
+  function touchSessionActivity(force = false) {
+    if (fnbState.autoLogoutWarnActive && !force) return;
+    if (fnbState.isLoggingOutExplicitly) return;
+    const nowMs = Date.now();
+    if (!force && nowMs - fnbState.lastActivityWriteMs < 4000) return;
+    fnbState.lastActivityWriteMs = nowMs;
+
+    if (isUserCurrentlyLoggedIn()) {
+      try {
+        localStorage.removeItem(EXPLICIT_LOGOUT_KEY);
+      } catch (e) {}
+      captureActiveUserSessionSafely(true);
+    } else {
+      const snap = readSessionSnapshot();
+      if (snap) {
+        snap.lastActivityAt = nowMs;
+        try {
+          localStorage.setItem(SESSION_SNAP_KEY, JSON.stringify(snap));
+        } catch (e) {}
+      }
+    }
+  }
+
+  function applyRestoredUserToHost(snap) {
+    if (!snap) return;
+    try {
+      if (snap.sessionEntries && typeof snap.sessionEntries === "object") {
+        Object.keys(snap.sessionEntries).forEach((k) => {
+          if (sessionStorage.getItem(k) === null) {
+            sessionStorage.setItem(k, snap.sessionEntries[k]);
+          }
+        });
+      }
+    } catch (e) {}
+
+    if (snap.user) {
+      try {
+        if (!window.currentUser) window.currentUser = snap.user;
+      } catch (e) {}
+      try {
+        if (typeof currentUser !== "undefined" && !currentUser) currentUser = snap.user;
+      } catch (e) {}
+      const st = getCoreAppState();
+      if (st && !st.currentUser && !st.activeUser) {
+        st.currentUser = snap.user;
+      }
+      const loginEl = findLoginOverlayElement();
+      const appShell = document.getElementById("sidebar-nav") || document.getElementById("module-container");
+      if (loginEl && appShell && isElementVisible(loginEl)) {
+        loginEl.classList.add("hidden");
+        loginEl.style.display = "none";
+      }
+    }
+  }
+
+  function restoreSessionOnRefreshIfValid() {
+    try {
+      if (localStorage.getItem(EXPLICIT_LOGOUT_KEY) === "1") return;
+    } catch (e) {}
+
+    const snap = readSessionSnapshot();
+    if (!snap) {
+      // Simpan snapshot awal jika host memang sudah login
+      setTimeout(() => captureActiveUserSessionSafely(true), 600);
+      return;
+    }
+
+    const cfg = getAutoLogoutConfig();
+    const lastMs = Number(snap.lastActivityAt || snap.savedAt || 0);
+    const elapsedMs = Date.now() - lastMs;
+
+    if (cfg.enabled && cfg.timeoutMinutes > 0 && lastMs > 0 && elapsedMs >= cfg.timeoutMinutes * 60000) {
+      // Sesi benar-benar kadaluarsa karena idle melebihi batas menit
+      try {
+        localStorage.removeItem(SESSION_SNAP_KEY);
+      } catch (e) {}
+      if (typeof showToast === "function") {
+        setTimeout(() => {
+          showToast(`Sesi berakhir otomatis karena tidak ada aktivitas lebih dari ${cfg.timeoutMinutes} menit.`, "warning");
+        }, 700);
+      }
+      return;
+    }
+
+    // Masih dalam masa aktif -> pertahankan sesi & perbarui timestamp aktivitas saat refresh
+    fnbState.restoredSessionOnThisLoad = true;
+    snap.lastActivityAt = Date.now();
+    try {
+      localStorage.setItem(SESSION_SNAP_KEY, JSON.stringify(snap));
+    } catch (e) {}
+
+    applyRestoredUserToHost(snap);
+    // Ulangi pengecekan singkat setelah inisialisasi async script host selesai
+    setTimeout(() => {
+      if (!fnbState.isLoggingOutExplicitly && fnbState.restoredSessionOnThisLoad) {
+        applyRestoredUserToHost(readSessionSnapshot());
+      }
+    }, 850);
+  }
+
+  function clearPersistedSessionForLogout() {
+    fnbState.isLoggingOutExplicitly = true;
+    fnbState.restoredSessionOnThisLoad = false;
+    if (fnbState.autoLogoutWarnInterval) {
+      clearInterval(fnbState.autoLogoutWarnInterval);
+      fnbState.autoLogoutWarnInterval = null;
+    }
+    fnbState.autoLogoutWarnActive = false;
+    try {
+      localStorage.removeItem(SESSION_SNAP_KEY);
+      localStorage.setItem(EXPLICIT_LOGOUT_KEY, "1");
+    } catch (e) {}
+  }
+
+  function performControlledLogout(reasonText) {
+    clearPersistedSessionForLogout();
+    if (typeof closeModal === "function") {
+      try { closeModal(); } catch (e) {}
+    }
+
+    const hostLogout =
+      window._arturOrigLogout ||
+      window._arturOrigDoLogout ||
+      window._arturOrigHandleLogout ||
+      window._arturOrigSignOut;
+
+    if (typeof hostLogout === "function") {
+      try {
+        hostLogout();
+        if (reasonText && typeof showToast === "function") showToast(reasonText, "warning");
+        return;
+      } catch (e) {}
+    }
+
+    try {
+      ["currentUser", "loggedInUser", "activeUser", "artur_user", "artur_session", "isLoggedIn"].forEach((k) => {
+        sessionStorage.removeItem(k);
+      });
+    } catch (e) {}
+
+    try {
+      window.currentUser = null;
+      window.loggedInUser = null;
+      window.activeUser = null;
+    } catch (e) {}
+    const st = getCoreAppState();
+    if (st) {
+      delete st.currentUser;
+      delete st.activeUser;
+    }
+
+    const loginEl = findLoginOverlayElement();
+    if (loginEl) {
+      loginEl.classList.remove("hidden");
+      loginEl.style.display = "";
+      if (reasonText && typeof showToast === "function") showToast(reasonText, "warning");
+    } else {
+      window.location.reload();
+    }
+  }
+
+  function showAutoLogoutWarningModal(timeoutMinutes) {
+    if (fnbState.autoLogoutWarnActive) return;
+    fnbState.autoLogoutWarnActive = true;
+    let remainingSec = 30;
+
+    if (typeof openModal !== "function") {
+      performControlledLogout(`Logout otomatis: tidak ada aktivitas selama ${timeoutMinutes} menit.`);
+      return;
+    }
+
+    openModal(
+      `
+      <div class="p-6 space-y-4 text-xs text-center">
+        <div class="w-14 h-14 mx-auto rounded-2xl bg-amber-500/20 text-amber-500 flex items-center justify-center text-3xl">⏳</div>
+        <div>
+          <h3 class="text-base font-black text-amber-500">Peringatan Logout Otomatis</h3>
+          <p class="text-slate-500 dark:text-slate-300 mt-1">
+            Tidak ada aktivitas selama <b>${timeoutMinutes} menit</b>.<br/>
+            Akun akan keluar otomatis dalam <b id="autologout-countdown-sec" class="font-mono text-rose-500 text-sm">${remainingSec}</b> detik.
+          </p>
+        </div>
+        <div class="flex justify-center gap-2 pt-2">
+          <button type="button" onclick="window.fnbActions.performLogoutNow()" class="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-extrabold cursor-pointer">
+            🚪 Logout Sekarang
+          </button>
+          <button type="button" onclick="window.fnbActions.stayLoggedInAfterWarning()" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black cursor-pointer">
+            ✅ Tetap Masuk
+          </button>
+        </div>
+      </div>
+    `,
+      "max-w-sm"
+    );
+
+    if (fnbState.autoLogoutWarnInterval) clearInterval(fnbState.autoLogoutWarnInterval);
+    fnbState.autoLogoutWarnInterval = setInterval(() => {
+      remainingSec -= 1;
+      const el = document.getElementById("autologout-countdown-sec");
+      if (el) el.textContent = String(Math.max(0, remainingSec));
+      if (remainingSec <= 0) {
+        clearInterval(fnbState.autoLogoutWarnInterval);
+        fnbState.autoLogoutWarnInterval = null;
+        performControlledLogout(`Logout otomatis: tidak ada aktivitas selama ${timeoutMinutes} menit.`);
+      }
+    }, 1000);
+  }
+
+  function initAutoLogoutWatcher() {
+    if (!fnbState.autoLogoutListenersAttached) {
+      const activityEvents = ["click", "keydown", "mousemove", "touchstart", "scroll", "wheel"];
+      activityEvents.forEach((evt) => {
+        window.addEventListener(evt, () => touchSessionActivity(false), { passive: true });
+      });
+
+      window.addEventListener("beforeunload", () => {
+        if (!fnbState.isLoggingOutExplicitly && isUserCurrentlyLoggedIn()) {
+          captureActiveUserSessionSafely(true);
+        }
+      });
+
+      window.addEventListener("storage", (e) => {
+        if (e.key === AUTOLOGOUT_CFG_KEY) {
+          updateSidebarBadges();
+          injectHeaderUtilityControls();
+        }
+      });
+
+      // Deteksi klik tombol logout manual
+      document.addEventListener(
+        "click",
+        (ev) => {
+          const btn = ev.target.closest("button, a");
+          if (!btn) return;
+          const id = (btn.id || "").toLowerCase();
+          const action = (btn.getAttribute("data-action") || "").toLowerCase();
+          const onclickAttr = (btn.getAttribute("onclick") || "").toLowerCase();
+          const txt = (btn.textContent || "").trim().toLowerCase();
+          const isExplicitLogoutBtn =
+            id.includes("logout") ||
+            id.includes("signout") ||
+            action === "logout" ||
+            onclickAttr.includes("logout(") ||
+            onclickAttr.includes("signout(") ||
+            txt === "logout" ||
+            txt === "log out" ||
+            txt === "sign out" ||
+            txt === "keluar akun";
+          if (isExplicitLogoutBtn) {
+            clearPersistedSessionForLogout();
+          }
+        },
+        true
+      );
+
+      fnbState.autoLogoutListenersAttached = true;
+    }
+
+    if (fnbState.autoLogoutInterval) clearInterval(fnbState.autoLogoutInterval);
+    fnbState.autoLogoutInterval = setInterval(() => {
+      if (fnbState.isLoggingOutExplicitly || fnbState.autoLogoutWarnActive) return;
+      if (!isUserCurrentlyLoggedIn()) return;
+
+      const cfg = getAutoLogoutConfig();
+      if (!cfg.enabled || cfg.timeoutMinutes <= 0) return;
+
+      const snap = readSessionSnapshot();
+      if (!snap || !snap.lastActivityAt) {
+        captureActiveUserSessionSafely(true);
+        return;
+      }
+
+      const elapsedMs = Date.now() - Number(snap.lastActivityAt);
+      if (elapsedMs >= cfg.timeoutMinutes * 60000) {
+        showAutoLogoutWarningModal(cfg.timeoutMinutes);
+      }
+    }, 5000);
+  }
+
+  function hookCoreLogoutFunctions() {
+    const names = [
+      ["logout", "_arturOrigLogout"],
+      ["doLogout", "_arturOrigDoLogout"],
+      ["handleLogout", "_arturOrigHandleLogout"],
+      ["signOut", "_arturOrigSignOut"]
+    ];
+    names.forEach(([fnName, origKey]) => {
+      if (typeof window[fnName] === "function" && !window[fnName]._fnbLogoutHooked) {
+        const origFn = window[fnName];
+        window[origKey] = origFn;
+        const wrapped = function () {
+          clearPersistedSessionForLogout();
+          return origFn.apply(this, arguments);
+        };
+        wrapped._fnbLogoutHooked = true;
+        window[fnName] = wrapped;
+      }
+    });
   }
 
   // ==========================================================================
@@ -1795,6 +2385,25 @@
       }
     });
 
+    if (!document.getElementById("artur-sidebar-utility-actions")) {
+      const utilBox = document.createElement("div");
+      utilBox.id = "artur-sidebar-utility-actions";
+      utilBox.className = "mt-3 pt-3 border-t border-slate-800 space-y-1.5";
+      utilBox.innerHTML = `
+        <button type="button" onclick="window.fnbActions.refreshAppAndData()" class="w-full flex items-center justify-between gap-2 px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-800/70 hover:bg-slate-700 text-slate-200 transition cursor-pointer">
+          <span class="flex items-center gap-2"><span id="sidebar-refresh-icon" class="inline-block">🔄</span><span>Refresh Data &amp; Tampilan</span></span>
+        </button>
+        <button type="button" onclick="window.fnbActions.openAutoLogoutSetupModal()" class="w-full flex items-center justify-between gap-2 px-3.5 py-2 rounded-xl text-xs font-bold bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 transition cursor-pointer">
+          <span class="flex items-center gap-2"><span>⏱️</span><span>Setup Auto-Logout</span></span>
+          <span id="badge-autologout-cfg" class="px-2 py-0.5 rounded-full text-[10px] font-black font-mono bg-amber-500/25 text-amber-200">${escapeHtml(getAutoLogoutBadgeText())}</span>
+        </button>
+        <button type="button" onclick="window.fnbActions.openDownloadAppModal()" class="w-full flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-black bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-slate-950 shadow transition cursor-pointer">
+          <span>📲</span><span>Unduh Sekarang (APK)</span>
+        </button>
+      `;
+      nav.appendChild(utilBox);
+    }
+
     if (!document.getElementById("artur-fnb-version-badge")) {
       const ver = document.createElement("div");
       ver.id = "artur-fnb-version-badge";
@@ -1857,6 +2466,10 @@
     setB("badge-fnb-attendance", attCount);
     setB("badge-fnb-shift", shiftOpen ? "OPEN" : "OFF");
     setB("badge-fnb-analytics", wasteCount);
+
+    const autoLogoutTxt = getAutoLogoutBadgeText();
+    setB("badge-autologout-cfg", autoLogoutTxt);
+    setB("artur-btn-autologout-label", autoLogoutTxt);
   }
 
   function injectPosFnbActionBar() {
@@ -3622,6 +4235,339 @@
   // 12. PUBLIC ACTIONS (window.fnbActions)
   // ==========================================================================
   window.fnbActions = {
+    // ==================== REFRESH TAMPILAN, PERUBAHAN & TRANSAKSI ====================
+    async refreshAppAndData() {
+      if (fnbState.isRefreshing) return;
+      fnbState.isRefreshing = true;
+
+      const hdrIcon = document.getElementById("artur-btn-refresh-icon");
+      const sideIcon = document.getElementById("sidebar-refresh-icon");
+      if (hdrIcon) hdrIcon.classList.add("animate-spin");
+      if (sideIcon) sideIcon.classList.add("animate-spin");
+
+      try {
+        // 1. Jika ada fungsi pull snapshot cloud dari core app, jalankan
+        const corePullFns = [
+          window.pullFullCloudSnapshot,
+          window.syncFromCloud,
+          window.loadCloudState,
+          window.refreshFromCloud
+        ];
+        for (const fn of corePullFns) {
+          if (typeof fn === "function") {
+            try {
+              await Promise.resolve(fn(true));
+              break;
+            } catch (e) {}
+          }
+        }
+
+        // 2. Cek pergantian tenant / lisensi & tarik ulang data F&B, meja, open bill, KDS
+        checkFnbTenantChangeAndResync();
+        await Promise.allSettled([verifyPosAccessFromCloud(), pullFnbFromCloud()]);
+
+        // 3. Perbarui badge, header, dan render ulang tampilan modul aktif
+        fnbState.lastRefreshedAt = Date.now();
+        injectHybridModeHeaderControl();
+        injectHeaderUtilityControls();
+        updateSidebarBadges();
+
+        if (fnbState.isAddonViewActive) {
+          rerenderPosScreen();
+        } else {
+          if (typeof renderCurrentModule === "function") {
+            renderCurrentModule();
+          } else if (typeof window.renderCurrentModule === "function") {
+            window.renderCurrentModule();
+          }
+          const tab = getActiveTabName();
+          if (tab === "pos") injectPosFnbActionBar();
+          else if (tab === "products") injectMenuSetupButtonsToProducts();
+        }
+
+        const timeLabel = new Date(fnbState.lastRefreshedAt).toLocaleTimeString("id-ID");
+        if (typeof showToast === "function") {
+          showToast(`✅ Data, transaksi & tampilan diperbarui (${timeLabel})!`, "success");
+        }
+      } catch (e) {
+        if (typeof showToast === "function") {
+          showToast("Gagal menyegarkan sebagian data. Pastikan koneksi internet aktif.", "warning");
+        }
+      } finally {
+        fnbState.isRefreshing = false;
+        setTimeout(() => {
+          document.getElementById("artur-btn-refresh-icon")?.classList.remove("animate-spin");
+          document.getElementById("sidebar-refresh-icon")?.classList.remove("animate-spin");
+        }, 450);
+      }
+    },
+
+    // ==================== UNDUH APLIKASI (APK / WEBAPK PWA) ====================
+    openDownloadAppModal() {
+      if (typeof openModal !== "function") return;
+      const st = getCoreAppState();
+      const rawApkUrl = String(st?.config?.apkDownloadUrl || "").trim();
+      const hasValidApk = isSafeHttpUrl(rawApkUrl);
+      const isInstalled = isStandaloneApp();
+      const canPromptPwa = Boolean(fnbState.deferredInstallPrompt);
+      const ua = navigator.userAgent || "";
+      const isIos = /iPhone|iPad|iPod/i.test(ua);
+      const appUrl = window.location.origin + window.location.pathname;
+
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <div class="flex items-center gap-2.5">
+              <span class="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-500 to-cyan-500 text-slate-950 flex items-center justify-center text-xl shadow">📲</span>
+              <div>
+                <h3 class="text-base font-black">Unduh Aplikasi (APK / Install Langsung)</h3>
+                <p class="text-[11px] text-slate-400">Pasang ARTUR POS di HP Android, Tablet, iPhone, atau PC</p>
+              </div>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+
+          ${
+            isInstalled
+              ? `<div class="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-600 dark:text-emerald-300 font-extrabold text-center">
+                   ✅ Aplikasi ARTUR POS sudah terpasang &amp; berjalan dalam mode Aplikasi!
+                 </div>`
+              : ""
+          }
+
+          <!-- OPSI 1: UNDUH FILE .APK ANDROID -->
+          <div class="p-4 rounded-2xl border border-emerald-500/40 bg-emerald-500/5 space-y-2.5">
+            <div class="font-black text-sm text-emerald-600 dark:text-emerald-400">1. Unduh File Installer Android (.APK)</div>
+            ${
+              hasValidApk
+                ? `<p class="text-[11px] text-slate-500 dark:text-slate-300">Klik tombol di bawah untuk mengunduh file <b>.APK</b> langsung ke perangkat Android Anda.</p>
+                   <div class="flex flex-wrap gap-2">
+                     <a href="${escapeHtml(rawApkUrl)}" target="_blank" rel="noopener" download class="flex-1 text-center px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black shadow">
+                       ⬇️ Unduh Sekarang (.APK)
+                     </a>
+                     <button type="button" onclick="window.fnbActions.copyCurrentAppUrl('${escapeHtml(rawApkUrl)}')" class="px-3 py-2.5 rounded-xl bg-slate-200 dark:bg-slate-800 font-bold cursor-pointer">
+                       📋 Salin Link
+                     </button>
+                   </div>`
+                : `<p class="text-[11px] text-slate-500 dark:text-slate-300">Link file <b>.APK</b> belum diatur. Anda bisa langsung pasang via <b>Install WebAPK</b> di bawah, atau masukkan link unduhan file .APK milik Anda:</p>`
+            }
+            <details class="pt-1">
+              <summary class="text-[11px] font-extrabold text-cyan-600 dark:text-cyan-400 cursor-pointer">⚙️ Atur / Ganti Link Download File .APK</summary>
+              <div class="mt-2 space-y-2">
+                <input id="inp-apk-download-url" type="url" value="${escapeHtml(rawApkUrl)}" placeholder="https://domain-anda.com/artur-pos.apk" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-[11px]" />
+                <div class="flex items-center justify-between gap-2">
+                  <a href="https://www.pwabuilder.com/" target="_blank" rel="noopener" class="text-[10px] font-bold text-amber-500 hover:underline">Buka PWABuilder (Ubah web → .APK) ↗</a>
+                  <button type="button" onclick="window.fnbActions.saveApkDownloadUrl()" class="px-3 py-1.5 rounded-lg bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">Simpan Link APK</button>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <!-- OPSI 2: INSTALL LANGSUNG (PWA / WEBAPK) -->
+          <div class="p-4 rounded-2xl border border-cyan-500/40 bg-cyan-500/5 space-y-2.5">
+            <div class="font-black text-sm text-cyan-600 dark:text-cyan-400">2. Install Langsung Jadi Aplikasi (Tanpa Play Store)</div>
+            ${
+              canPromptPwa
+                ? `<button type="button" onclick="window.fnbActions.triggerPwaInstall()" class="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 hover:from-cyan-400 hover:to-emerald-400 text-slate-950 font-black text-sm shadow cursor-pointer">
+                     🚀 Unduh &amp; Install Sekarang
+                   </button>`
+                : isIos
+                ? `<ol class="list-decimal pl-4 space-y-1 text-[11px] text-slate-600 dark:text-slate-300">
+                     <li>Buka halaman ini menggunakan browser <b>Safari</b>.</li>
+                     <li>Ketuk ikon <b>Share / Bagikan</b> (kotak dengan panah ke atas).</li>
+                     <li>Pilih <b>Add to Home Screen / Tambahkan ke Layar Utama</b>.</li>
+                   </ol>`
+                : `<ol class="list-decimal pl-4 space-y-1 text-[11px] text-slate-600 dark:text-slate-300">
+                     <li>Buka di <b>Google Chrome</b> / <b>Edge</b> (Android atau PC).</li>
+                     <li>Ketuk menu <b>⋮</b> (pojok kanan atas browser) atau ikon Install di address bar.</li>
+                     <li>Pilih <b>Install app / Tambahkan ke layar utama</b> → <b>Install</b>.</li>
+                   </ol>`
+            }
+            <div class="flex items-center justify-between gap-2 pt-1">
+              <span class="text-[10px] font-mono text-slate-400 truncate">${escapeHtml(appUrl)}</span>
+              <button type="button" onclick="window.fnbActions.copyCurrentAppUrl('${escapeHtml(appUrl)}')" class="px-2.5 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 text-[10px] font-bold shrink-0 cursor-pointer">Salin URL</button>
+            </div>
+          </div>
+
+          <div class="flex justify-end">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold cursor-pointer">Tutup</button>
+          </div>
+        </div>
+      `,
+        "max-w-md"
+      );
+    },
+
+    async triggerPwaInstall() {
+      const promptEvt = fnbState.deferredInstallPrompt;
+      if (!promptEvt) {
+        if (typeof showToast === "function") {
+          showToast("Silakan gunakan menu browser (⋮ → Install app / Tambahkan ke layar utama).", "info");
+        }
+        return;
+      }
+      try {
+        promptEvt.prompt();
+        const choice = await promptEvt.userChoice;
+        if (choice?.outcome === "accepted") {
+          fnbState.deferredInstallPrompt = null;
+          if (typeof closeModal === "function") closeModal();
+        }
+      } catch (e) {}
+    },
+
+    saveApkDownloadUrl() {
+      const raw = document.getElementById("inp-apk-download-url")?.value.trim() || "";
+      if (raw && !isSafeHttpUrl(raw)) {
+        if (typeof showToast === "function") {
+          showToast("Link APK harus diawali https://, http://, atau /", "warning");
+        }
+        return;
+      }
+      const st = getCoreAppState();
+      if (!st) return;
+      if (!st.config) st.config = {};
+      st.config.apkDownloadUrl = raw;
+      persistCoreStateToCloud();
+      if (typeof showToast === "function") {
+        showToast(raw ? "Link unduhan APK berhasil disimpan!" : "Link APK dikosongkan.", "success");
+      }
+      this.openDownloadAppModal();
+    },
+
+    copyCurrentAppUrl(urlToCopy) {
+      const val = String(urlToCopy || window.location.origin + window.location.pathname);
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard
+          .writeText(val)
+          .then(() => {
+            if (typeof showToast === "function") showToast("Link berhasil disalin!", "success");
+          })
+          .catch(() => {});
+      }
+    },
+
+    // ==================== SETUP LOGOUT OTOMATIS ====================
+    openAutoLogoutSetupModal() {
+      if (typeof openModal !== "function") return;
+      const cfg = getAutoLogoutConfig();
+      const snap = readSessionSnapshot();
+      const lastAct = snap?.lastActivityAt ? new Date(snap.lastActivityAt).toLocaleTimeString("id-ID") : "-";
+      let remainingText = "Nonaktif (Tetap Login)";
+      if (cfg.enabled && cfg.timeoutMinutes > 0 && snap?.lastActivityAt) {
+        const leftMs = Math.max(0, cfg.timeoutMinutes * 60000 - (Date.now() - Number(snap.lastActivityAt)));
+        const leftMin = Math.floor(leftMs / 60000);
+        const leftSec = Math.floor((leftMs % 60000) / 1000);
+        remainingText = `${leftMin} mnt ${leftSec} dtk lagi`;
+      }
+      const presets = [5, 10, 15, 30, 60, 120];
+
+      openModal(
+        `
+        <div class="p-6 space-y-4 text-xs">
+          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <div class="flex items-center gap-2.5">
+              <span class="w-9 h-9 rounded-xl bg-amber-500/20 text-amber-500 flex items-center justify-center text-lg">⏱️</span>
+              <div>
+                <h3 class="text-base font-black">Setup Logout Otomatis</h3>
+                <p class="text-[11px] text-slate-400">Atur waktu idle otomatis tanpa logout saat halaman di-refresh</p>
+              </div>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">✕</button>
+          </div>
+
+          <div class="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-700 dark:text-emerald-300 leading-relaxed">
+            🛡️ <b>Anti-Logout saat Refresh Aktif:</b> Menekan <b>F5 / Refresh / Reload</b> <u>tidak akan</u> mengeluarkan akun Anda selama batas waktu idle belum tercapai.
+          </div>
+
+          <label class="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 cursor-pointer">
+            <div>
+              <div class="font-extrabold">Aktifkan Logout Otomatis saat Idle</div>
+              <div class="text-[10px] text-slate-400">Jika mati, akun tetap login sampai tombol Logout diklik.</div>
+            </div>
+            <input id="inp-autologout-enabled" type="checkbox" ${cfg.enabled ? "checked" : ""} class="w-5 h-5 accent-amber-500 shrink-0" />
+          </label>
+
+          <div class="space-y-2">
+            <div class="font-bold">Pilih Cepat Durasi Idle:</div>
+            <div class="grid grid-cols-3 gap-2">
+              ${presets
+                .map(
+                  (m) => `<button type="button" onclick="window.fnbActions.setAutoLogoutPreset(${m})" class="py-2 rounded-xl border font-extrabold cursor-pointer transition ${
+                    Number(cfg.timeoutMinutes) === m && cfg.enabled
+                      ? "border-amber-500 bg-amber-500/20 text-amber-600 dark:text-amber-300"
+                      : "border-slate-300 dark:border-slate-700 hover:border-amber-500"
+                  }">${m} Menit</button>`
+                )
+                .join("")}
+            </div>
+          </div>
+
+          <div>
+            <label class="font-bold block mb-1">Atau Masukkan Menit Custom (1 – 1440 menit)</label>
+            <input id="inp-autologout-minutes" type="number" min="1" max="1440" value="${Number(cfg.timeoutMinutes || 30)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-sm font-black" />
+          </div>
+
+          <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/60 flex items-center justify-between text-[11px]">
+            <span>Aktivitas terakhir: <b class="font-mono">${escapeHtml(lastAct)}</b></span>
+            <span class="font-black text-amber-500">${escapeHtml(remainingText)}</span>
+          </div>
+
+          <div class="flex justify-end gap-2 pt-1">
+            <button type="button" onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer">Batal</button>
+            <button type="button" onclick="window.fnbActions.saveAutoLogoutSetup()" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-navy-950 font-black cursor-pointer">
+              💾 Simpan Pengaturan
+            </button>
+          </div>
+        </div>
+      `,
+        "max-w-md"
+      );
+    },
+
+    setAutoLogoutPreset(minutes) {
+      const chk = document.getElementById("inp-autologout-enabled");
+      const inp = document.getElementById("inp-autologout-minutes");
+      if (chk) chk.checked = true;
+      if (inp) inp.value = String(minutes);
+    },
+
+    saveAutoLogoutSetup() {
+      const enabled = Boolean(document.getElementById("inp-autologout-enabled")?.checked);
+      const rawMin = Number(document.getElementById("inp-autologout-minutes")?.value || 30);
+      if (enabled && (!Number.isFinite(rawMin) || rawMin < 1)) {
+        if (typeof showToast === "function") showToast("Durasi minimal 1 menit!", "warning");
+        return;
+      }
+      const saved = saveAutoLogoutConfigData({ enabled, timeoutMinutes: rawMin });
+      touchSessionActivity(true);
+      if (typeof closeModal === "function") closeModal();
+      if (typeof showToast === "function") {
+        showToast(
+          saved.enabled
+            ? `Auto-logout diatur ke ${saved.timeoutMinutes} menit (aman saat refresh).`
+            : "Auto-logout dinonaktifkan (akun tetap masuk sampai Logout manual).",
+          "success"
+        );
+      }
+    },
+
+    stayLoggedInAfterWarning() {
+      if (fnbState.autoLogoutWarnInterval) {
+        clearInterval(fnbState.autoLogoutWarnInterval);
+        fnbState.autoLogoutWarnInterval = null;
+      }
+      fnbState.autoLogoutWarnActive = false;
+      touchSessionActivity(true);
+      if (typeof closeModal === "function") closeModal();
+      if (typeof showToast === "function") showToast("Sesi diperpanjang. Selamat melanjutkan aktivitas!", "success");
+    },
+
+    performLogoutNow() {
+      performControlledLogout("Anda telah logout dari sistem.");
+    },
+
     setTableAreaFilter(area) {
       fnbState.activeTableAreaFilter = area || "ALL";
       renderFnbTablesView();
@@ -6501,6 +7447,8 @@
   // 13. HOOK CHECKOUT KASIR, DOM WATCHER & BOOTSTRAP
   // ==========================================================================
   function hookCorePosFunctions() {
+    hookCoreLogoutFunctions();
+
     if (!document._fnbSidebarGuardAttached) {
       document.addEventListener(
         "click",
@@ -6650,6 +7598,9 @@
       if (!document.getElementById("artur-hybrid-mode-switcher")) {
         injectHybridModeHeaderControl();
       }
+      if (!document.getElementById("artur-header-utility-bar")) {
+        injectHeaderUtilityControls();
+      }
       const tab = getActiveTabName();
       if (tab === "pos" && !document.getElementById("fnb-pos-cart-bar")) {
         injectPosFnbActionBar();
@@ -6666,6 +7617,7 @@
     fnbState.pollingInterval = setInterval(() => {
       fnbState.pollTickCount += 1;
       hookCorePosFunctions();
+      captureActiveUserSessionSafely(false);
       checkFnbTenantChangeAndResync();
       pullFnbFromCloud();
       updateSidebarBadges();
@@ -6688,6 +7640,10 @@
     try {
       console.info(`[ARTUR POS F&B Addons] Loaded v${ARTUR_FNB_VERSION} (${ARTUR_FNB_BUILD_DATE})`);
     } catch (e) {}
+    ensureDynamicWebManifest();
+    setupPwaInstallListener();
+    restoreSessionOnRefreshIfValid();
+    initAutoLogoutWatcher();
     loadFnbLocalCache();
     ensureFnbAccountingCoa();
     ensureCrmLoyaltyStore();
@@ -6696,6 +7652,7 @@
     setupAudioAutoUnlock();
     injectSidebarNavigation();
     injectHybridModeHeaderControl();
+    injectHeaderUtilityControls();
     hookCorePosFunctions();
     startPersistentDomWatcher();
     setupFnbSupabaseRealtime();
