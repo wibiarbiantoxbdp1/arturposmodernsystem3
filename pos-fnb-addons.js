@@ -6950,3 +6950,253 @@ cursor-pointer">
   // Aktifkan otomatis saat addon dimuat
   window.startAutoLogoutWatcher();
 })();
+
+// =========================================================================
+// ADDON ARTUR POS: TOMBOL SHORTCUT ANDROID DI DEKAT MODE F&B + AUTO-LOGOUT
+// Tempelkan kode ini di bagian paling bawah file pos-fnb-addons.js Anda
+// =========================================================================
+
+(function () {
+  let deferredInstallPrompt = null;
+  let autoLogoutTimerId = null;
+  let lastUserActivityTs = Date.now();
+  let autoLogoutWarned = false;
+
+  // Tangkap event install PWA resmi dari Chrome/Edge Android
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+  });
+
+  function getLogoSrc() {
+    if (typeof appState !== "undefined" && appState?.config?.customLogoUrl) {
+      return appState.config.customLogoUrl;
+    }
+    return "./logo-artur-pos.png";
+  }
+
+  // Pastikan meta tag PWA & icon terpasang agar shortcut Android memakai nama & logo Artur POS
+  function ensureAndroidShortcutMeta() {
+    const head = document.head;
+    if (!head) return;
+    if (!document.querySelector('meta[name="mobile-web-app-capable"]')) {
+      const m = document.createElement("meta");
+      m.name = "mobile-web-app-capable";
+      m.content = "yes";
+      head.appendChild(m);
+    }
+    if (!document.querySelector('meta[name="apple-mobile-web-app-title"]')) {
+      const m = document.createElement("meta");
+      m.name = "apple-mobile-web-app-title";
+      m.content = "Artur POS";
+      head.appendChild(m);
+    }
+    if (!document.querySelector('link[rel="apple-touch-icon"]')) {
+      const link = document.createElement("link");
+      link.rel = "apple-touch-icon";
+      link.href = getLogoSrc();
+      head.appendChild(link);
+    }
+  }
+
+  // Download file shortcut HTML (cadangan untuk Desktop / browser tanpa PWA)
+  window.downloadArturLauncher = function () {
+    const appUrl = window.location.href.split("?")[0].split("#")[0];
+    const storeName = (typeof appState !== "undefined" && appState?.config?.storeName) || "Artur POS";
+    const launcherHtml = `<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <title>${storeName} - Shortcut</title>
+  <meta http-equiv="refresh" content="0; url=${appUrl}">
+  <style>
+    body { font-family: sans-serif; background: #0B132B; color: #fff; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; text-align: center; }
+    a { color: #00D2FF; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <div>
+    <h2>Membuka ${storeName}...</h2>
+    <p>Jika tidak terbuka otomatis, <a href="${appUrl}">klik di sini untuk membuka Artur POS</a>.</p>
+  </div>
+</body>
+</html>`;
+
+    const blob = new Blob([launcherHtml], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "Artur-POS-Shortcut.html";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    if (typeof showToast === "function") {
+      showToast("Shortcut Artur-POS-Shortcut.html berhasil diunduh!", "success");
+    }
+  };
+
+  // Trigger tambah Shortcut ke Layar Utama Android
+  window.triggerPwaInstall = async function () {
+    if (deferredInstallPrompt) {
+      deferredInstallPrompt.prompt();
+      const choice = await deferredInstallPrompt.userChoice;
+      if (choice.outcome === "accepted" && typeof showToast === "function") {
+        showToast("Shortcut Artur POS berhasil ditambahkan ke Layar Utama Android!", "success");
+      }
+      deferredInstallPrompt = null;
+    } else {
+      const msg = "Di Chrome Android: ketuk ikon titik tiga (⋮) di kanan atas → pilih 'Tambahkan ke layar utama' (Add to Home screen).";
+      if (typeof showToast === "function") showToast(msg, "info");
+    }
+  };
+
+  // Modal Shortcut Android (tanpa link APK palsu yang bikin download gagal)
+  window.openDownloadAppModal = function () {
+    const logoSrc = getLogoSrc();
+    if (typeof openModal !== "function") return;
+
+    openModal(`
+      <div class="p-6 space-y-4 text-xs">
+        <div class="flex items-start justify-between gap-3">
+          <div class="flex items-center gap-3.5">
+            <div class="w-14 h-14 rounded-2xl bg-white p-1.5 shadow border border-slate-200 flex items-center justify-center overflow-hidden shrink-0">
+              <img src="${logoSrc}" alt="Logo Artur POS" onerror="this.style.display='none';" class="w-full h-full object-contain rounded-xl" />
+            </div>
+            <div>
+              <span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[10px] font-black uppercase">SHORTCUT ANDROID</span>
+              <h3 class="text-base font-black mt-0.5">Pasang <span class="text-brand-600 dark:text-cyanbrand-400">Artur POS</span> di HP</h3>
+              <p class="text-[11px] text-slate-400">Muncul seperti aplikasi di layar utama Android tanpa download APK.</p>
+            </div>
+          </div>
+          <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
+        </div>
+
+        <button type="button" onclick="triggerPwaInstall()" class="w-full py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-sm flex items-center justify-center gap-2 shadow-lg transition">
+          <span>+ Tambah Shortcut ke Layar Utama HP</span>
+        </button>
+
+        <div class="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2">
+          <div class="font-extrabold text-brand-700 dark:text-cyanbrand-400">Cara Manual di HP Android (Chrome):</div>
+          <ol class="list-decimal list-inside space-y-1 text-[11px] text-slate-600 dark:text-slate-300">
+            <li>Ketuk tombol <strong>titik tiga (⋮)</strong> di pojok kanan atas browser Chrome.</li>
+            <li>Pilih menu <strong>Tambahkan ke layar utama</strong> (<em>Add to Home screen</em>) atau <strong>Instal aplikasi</strong>.</li>
+            <li>Ketuk <strong>Tambahkan</strong> — ikon <strong>Artur POS</strong> langsung muncul di beranda HP Anda.</li>
+          </ol>
+        </div>
+
+        <button type="button" onclick="downloadArturLauncher()" class="w-full py-2.5 rounded-xl bg-navy-900 hover:bg-navy-800 text-cyanbrand-400 font-bold text-xs flex items-center justify-center gap-2 transition">
+          <span>Download File Shortcut Desktop (.html)</span>
+        </button>
+      </div>
+    `, "max-w-md");
+  };
+
+  // =========================================================================
+  // SUNTIK TOMBOL SHORTCUT & AUTO-LOGOUT OTOMATIS DI DEKAT MODE F&B
+  // =========================================================================
+  function injectShortcutButtonNearModeFnb() {
+    if (document.getElementById("artur-shortcut-header-btn")) return;
+
+    // Cari elemen badge / tombol Mode F&B di header
+    const candidates = [
+      document.getElementById("business-mode-badge"),
+      document.getElementById("biz-mode-badge"),
+      ...Array.from(document.querySelectorAll("header button, header span, header div")).filter((el) => {
+        const txt = (el.textContent || "").trim().toUpperCase();
+        return (
+          el.children.length <= 2 &&
+          (txt.includes("MODE F&B") || txt === "F&B" || txt.includes("F&B / RESTO") || txt.includes("RETAIL"))
+        );
+      })
+    ].filter(Boolean);
+
+    const target = candidates[0];
+    if (!target || !target.parentNode) return;
+
+    const wrap = document.createElement("div");
+    wrap.id = "artur-shortcut-header-btn";
+    wrap.className = "inline-flex items-center gap-1.5 ml-1.5";
+    wrap.innerHTML = `
+      <button type="button" onclick="openDownloadAppModal()" title="Tambah Shortcut Aplikasi Artur POS ke Layar Utama Android"
+        class="px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40 flex items-center gap-1.5 transition shrink-0">
+        <span>📲</span>
+        <span>Shortcut App</span>
+      </button>
+      <span id="auto-logout-countdown" title="Sisa waktu Auto-Logout otomatis"
+        class="hidden sm:inline-flex items-center px-2 py-1 rounded-xl text-[10px] font-mono font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 shrink-0">
+        Auto: 15:00
+      </span>
+    `;
+
+    target.insertAdjacentElement("afterend", wrap);
+  }
+
+  // Pantau perubahan DOM agar tombol tetap muncul setelah login / pindah tab
+  function startHeaderButtonObserver() {
+    injectShortcutButtonNearModeFnb();
+    setInterval(injectShortcutButtonNearModeFnb, 1500);
+  }
+
+  // =========================================================================
+  // AUTO-LOGOUT OTOMATIS (IDLE TIMEOUT)
+  // =========================================================================
+  function getAutoLogoutMinutes() {
+    const m = Number((typeof appState !== "undefined" && appState?.config?.autoLogoutMinutes) ?? 15);
+    return isNaN(m) || m < 0 ? 0 : m;
+  }
+
+  window.resetAutoLogoutTimer = function () {
+    lastUserActivityTs = Date.now();
+    autoLogoutWarned = false;
+  };
+
+  window.startAutoLogoutWatcher = function () {
+    if (autoLogoutTimerId) clearInterval(autoLogoutTimerId);
+    const events = ["mousemove", "mousedown", "keydown", "touchstart", "scroll", "click"];
+    events.forEach((evt) => {
+      window.removeEventListener(evt, window.resetAutoLogoutTimer);
+      window.addEventListener(evt, window.resetAutoLogoutTimer, { passive: true });
+    });
+
+    window.resetAutoLogoutTimer();
+    autoLogoutTimerId = setInterval(() => {
+      if (typeof currentUser === "undefined" || !currentUser) return;
+      const limitMin = getAutoLogoutMinutes();
+      const badge = document.getElementById("auto-logout-countdown");
+      if (limitMin <= 0) {
+        if (badge) badge.textContent = "Auto: OFF";
+        return;
+      }
+
+      const limitMs = limitMin * 60 * 1000;
+      const elapsedMs = Date.now() - lastUserActivityTs;
+      const remainingSec = Math.max(0, Math.ceil((limitMs - elapsedMs) / 1000));
+
+      if (badge) {
+        const m = Math.floor(remainingSec / 60);
+        const s = remainingSec % 60;
+        badge.textContent = `Auto: ${m}:${String(s).padStart(2, "0")}`;
+      }
+
+      if (remainingSec <= 30 && remainingSec > 0 && !autoLogoutWarned) {
+        autoLogoutWarned = true;
+        if (typeof showToast === "function") {
+          showToast(`Sesi tidak aktif! Akan logout otomatis dalam ${remainingSec} detik.`, "warning");
+        }
+      }
+
+      if (elapsedMs >= limitMs) {
+        if (typeof showToast === "function") {
+          showToast(`Logout otomatis karena tidak ada aktivitas selama ${limitMin} menit.`, "warning");
+        }
+        if (typeof handleLogout === "function") handleLogout();
+      }
+    }, 1000);
+  };
+
+  // Inisialisasi
+  ensureAndroidShortcutMeta();
+  startHeaderButtonObserver();
+  window.startAutoLogoutWatcher();
+})();
