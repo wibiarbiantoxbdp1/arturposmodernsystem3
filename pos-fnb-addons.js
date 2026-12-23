@@ -1,6 +1,6 @@
 /* ============================================================================
  * ARTUR POS — F&B, KDS, QR SELF-ORDER, CRM LOYALTY, VOUCHER, OPNAME, ABSENSI
- * File: pos-fnb-addons.js (Version 23.12.2026.3.05)
+ * File: pos-fnb-addons.js (Version 23.12.2026.3.06)
  * Perbaikan & Fitur Lengkap:
  *  1. Fix Race Condition Status Denah Meja (KOSONG <-> TERISI <-> BOOKED <-> MENUNGGU_BILL)
  *  2. Split Bill, Move Table, Join Table & Void/Waste Item (Jurnal 5205)
@@ -18,12 +18,22 @@
  * 13. Hardening Blank Putih v3.05: Isolasi Snapshot per Path GitHub Pages, Crash-Loop Breaker,
  *     Recursive User Snapshot (Anti-Loss Nested Permissions), Validasi Visual Konten Nyata,
  *     Rollback Reveal Shell, Error/Resource Capture & Panel Recovery Inline Zero-CSS
+ * 14. Hardening v3.06: Guard Anti Double-Load Script, Diagnostik Lanjutan Panel Recovery
+ *     (Deteksi Duplikat Tag pos-fnb-addons.js, Status Online/SW/Chart/Supabase/appState/DOM Host)
+ *     & Toleransi Waktu Muat untuk Koneksi HP Lambat
  * ============================================================================ */
 
 (function () {
   "use strict";
 
-  const ARTUR_FNB_VERSION = "23.12.2026.3.05";
+  // Guard anti double-load agar jika index.html memuat pos-fnb-addons.js lebih dari sekali
+  // tidak terjadi duplikasi listener, observer, atau polling timer.
+  if (window.__ARTUR_FNB_LOADED__) {
+    return;
+  }
+  window.__ARTUR_FNB_LOADED__ = true;
+
+  const ARTUR_FNB_VERSION = "23.12.2026.3.06";
   const ARTUR_FNB_BUILD_DATE = "2026-12-23";
   window.ARTUR_FNB_VERSION = ARTUR_FNB_VERSION;
 
@@ -50,6 +60,7 @@
 
   const fnbState = {
     initialized: false,
+    bootStartedAt: Date.now(),
     activeTenantId: null,
     isAddonViewActive: false,
     activeTableAreaFilter: "ALL",
@@ -1385,6 +1396,51 @@
     });
   }
 
+  function collectBlankScreenDiagnostics() {
+    const diag = {
+      online: typeof navigator !== "undefined" ? navigator.onLine : true,
+      readyState: document.readyState || "unknown",
+      addonScripts: [],
+      hasAppState: false,
+      hasSupabase: false,
+      hasChart: false,
+      hasLoginEl: false,
+      hasModuleContainer: false,
+      hasSidebarNav: false,
+      hasMainEl: false,
+      bodyChildCount: 0,
+      hasSwController: false
+    };
+    try {
+      const scripts = Array.from(document.querySelectorAll("script[src]"));
+      diag.addonScripts = scripts
+        .map((s) => s.getAttribute("src") || s.src || "")
+        .filter((src) => /pos-fnb-addons\.js/i.test(src));
+    } catch (e) {}
+    try {
+      diag.hasAppState = Boolean((typeof appState !== "undefined" && appState) || window.appState);
+    } catch (e) {
+      diag.hasAppState = Boolean(window.appState);
+    }
+    try {
+      diag.hasSupabase = Boolean(window.supabase || window.supabaseClient);
+    } catch (e) {}
+    try {
+      diag.hasChart = typeof window.Chart !== "undefined";
+    } catch (e) {}
+    try {
+      diag.hasLoginEl = Boolean(findLoginOverlayElement());
+      diag.hasModuleContainer = Boolean(document.getElementById("module-container"));
+      diag.hasSidebarNav = Boolean(document.getElementById("sidebar-nav"));
+      diag.hasMainEl = Boolean(document.querySelector("main"));
+      diag.bodyChildCount = document.body ? document.body.children.length : 0;
+    } catch (e) {}
+    try {
+      diag.hasSwController = Boolean(navigator.serviceWorker && navigator.serviceWorker.controller);
+    } catch (e) {}
+    return diag;
+  }
+
   // Panel pemulihan & diagnostik zero-CSS (tidak tergantung Tailwind / CDN) saat layar Chrome HP putih
   function showBlankScreenRecoveryPanel() {
     if (fnbState.recoveryPanelDismissed) return;
@@ -1396,13 +1452,58 @@
       hasBusinessData = Boolean(localStorage.getItem("ARTUR_POS_ENTERPRISE_V3"));
     } catch (e) {}
 
+    const diag = collectBlankScreenDiagnostics();
+    const hasDupAddon = diag.addonScripts.length > 1;
+
+    const dupWarnHtml = hasDupAddon
+      ? `<div style="margin-top:10px;padding:9px 10px;border-radius:10px;background:#fffbeb;border:1px solid #fcd34d;color:#92400e;font-size:11px;line-height:1.45;text-align:left;word-break:break-word;">
+          <div style="font-weight:800;margin-bottom:3px;">⚠️ Terdeteksi ${diag.addonScripts.length}x tag pos-fnb-addons.js di index.html:</div>
+          ${diag.addonScripts.map((src) => `<div style="font-family:monospace;">• ${escapeHtml(src)}</div>`).join("")}
+          <div style="margin-top:3px;">Sisakan hanya 1 tag script agar tidak bentrok.</div>
+        </div>`
+      : "";
+
+    const chip = (label, ok, valText) =>
+      `<span style="display:inline-block;padding:3px 7px;border-radius:6px;font-family:monospace;font-size:10px;font-weight:700;background:${
+        ok ? "#ecfdf5" : "#fff1f2"
+      };color:${ok ? "#065f46" : "#9f1239"};border:1px solid ${ok ? "#a7f3d0" : "#fecdd3"};">${escapeHtml(
+        label
+      )}: ${escapeHtml(valText)}</span>`;
+
+    const domSummary = [
+      diag.hasLoginEl ? "login" : null,
+      diag.hasModuleContainer ? "module" : null,
+      diag.hasMainEl ? "main" : null,
+      diag.hasSidebarNav ? "sidebar" : null
+    ]
+      .filter(Boolean)
+      .join("/") || `0 (${diag.bodyChildCount} node)`;
+
+    const diagHtml = `
+      <div style="margin-top:10px;padding:9px 10px;border-radius:10px;background:#f8fafc;border:1px solid #e2e8f0;text-align:left;">
+        <div style="font-size:10px;font-weight:800;color:#475569;margin-bottom:5px;text-transform:uppercase;letter-spacing:.03em;">Diagnostik Cepat Perangkat:</div>
+        <div style="display:flex;flex-wrap:wrap;gap:4px;">
+          ${chip("Net", diag.online, diag.online ? "Online" : "Offline")}
+          ${chip("DOM", diag.readyState === "complete", diag.readyState)}
+          ${chip("Chart", diag.hasChart, diag.hasChart ? "OK" : "Gagal")}
+          ${chip("Supa", diag.hasSupabase, diag.hasSupabase ? "OK" : "Kosong")}
+          ${chip("State", diag.hasAppState, diag.hasAppState ? "OK" : "Kosong")}
+          ${chip("Addon", diag.addonScripts.length === 1, diag.addonScripts.length + "x")}
+          ${chip("Shell", diag.hasLoginEl || diag.hasModuleContainer || diag.hasMainEl, domSummary)}
+          <span id="artur-diag-sw-chip" style="display:inline-block;padding:3px 7px;border-radius:6px;font-family:monospace;font-size:10px;font-weight:700;background:#f1f5f9;color:#334155;border:1px solid #cbd5e1;">SW: ${
+            diag.hasSwController ? "Aktif" : "Cek..."
+          }</span>
+        </div>
+      </div>
+    `;
+
     const errHtml =
       fnbState.bootErrors.length > 0
-        ? `<div style="margin-top:12px;padding:10px;border-radius:10px;background:#fff1f2;border:1px solid #fecdd3;color:#9f1239;font-family:monospace;font-size:11px;line-height:1.45;text-align:left;word-break:break-word;max-height:150px;overflow:auto;">
+        ? `<div style="margin-top:10px;padding:10px;border-radius:10px;background:#fff1f2;border:1px solid #fecdd3;color:#9f1239;font-family:monospace;font-size:11px;line-height:1.45;text-align:left;word-break:break-word;max-height:140px;overflow:auto;">
             <div style="font-weight:700;margin-bottom:4px;">Detail Error Terdeteksi:</div>
             ${fnbState.bootErrors.map((e) => `<div>• ${escapeHtml(e)}</div>`).join("")}
           </div>`
-        : `<div style="margin-top:12px;padding:10px;border-radius:10px;background:#f1f5f9;border:1px solid #cbd5e1;color:#334155;font-size:12px;line-height:1.45;text-align:left;">
+        : `<div style="margin-top:10px;padding:10px;border-radius:10px;background:#f1f5f9;border:1px solid #cbd5e1;color:#334155;font-size:12px;line-height:1.45;text-align:left;">
             Tidak ada error runtime yang tertangkap dari <code>pos-fnb-addons.js</code>. Kemungkinan penyebab: cache Service Worker lama, script/CDN di <code>index.html</code> gagal dimuat di koneksi HP, atau struktur ID kontainer utama belum tampil.
           </div>`;
 
@@ -1410,11 +1511,11 @@
     panel.id = "artur-blank-recovery-panel";
     panel.setAttribute(
       "style",
-      "position:fixed;inset:0;z-index:2147483647;background:#0f172a;color:#0f172a;display:flex;align-items:center;justify-content:center;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-sizing:border-box;"
+      "position:fixed;inset:0;z-index:2147483647;background:#0f172a;color:#0f172a;display:flex;align-items:center;justify-content:center;padding:16px;overflow-y:auto;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-sizing:border-box;"
     );
 
     panel.innerHTML = `
-      <div style="width:100%;max-width:420px;background:#ffffff;border-radius:18px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,0.45);box-sizing:border-box;text-align:center;">
+      <div style="width:100%;max-width:420px;max-height:92vh;overflow-y:auto;background:#ffffff;border-radius:18px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,0.45);box-sizing:border-box;text-align:center;">
         <div style="width:48px;height:48px;border-radius:14px;background:#fef3c7;color:#b45309;display:flex;align-items:center;justify-content:center;font-size:24px;margin:0 auto 10px;">⚠️</div>
         <h2 style="margin:0;font-size:17px;font-weight:800;color:#0f172a;">Tampilan Belum Termuat</h2>
         <p style="margin:6px 0 0;font-size:12px;color:#475569;line-height:1.5;">
@@ -1422,10 +1523,12 @@
           <span style="font-family:monospace;font-size:11px;color:#64748b;">v${escapeHtml(ARTUR_FNB_VERSION)} • ${escapeHtml(CURRENT_APP_PATH)}</span>
         </p>
         ${errHtml}
+        ${dupWarnHtml}
+        ${diagHtml}
         <div style="margin-top:10px;font-size:11px;color:${hasBusinessData ? "#047857" : "#64748b"};font-weight:600;">
           ${hasBusinessData ? "✅ Data transaksi & produk lokal Anda tetap aman (tidak ikut terhapus)." : "ℹ️ Tidak ada cache lokal produk yang tersimpan di perangkat ini."}
         </div>
-        <div style="display:flex;flex-direction:column;gap:8px;margin-top:16px;">
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:14px;">
           <button type="button" id="artur-btn-recover-clean" style="width:100%;padding:12px 14px;border:none;border-radius:12px;background:#0891b2;color:#ffffff;font-weight:800;font-size:13px;cursor:pointer;">
             🔄 Reload Bersih (Reset Sesi &amp; Cache)
           </button>
@@ -1451,6 +1554,29 @@
     panel.querySelector("#artur-btn-recover-close")?.addEventListener("click", () => {
       fnbState.recoveryPanelDismissed = true;
       removeBlankScreenRecoveryPanel();
+    });
+
+    safeRun(() => {
+      const swChip = panel.querySelector("#artur-diag-sw-chip");
+      if (!swChip) return;
+      if (!("serviceWorker" in navigator) || typeof navigator.serviceWorker.getRegistrations !== "function") {
+        swChip.textContent = "SW: N/A";
+        return;
+      }
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => {
+          const count = Array.isArray(regs) ? regs.length : 0;
+          swChip.textContent = count > 0 ? `SW: ${count} aktif` : "SW: 0";
+          if (count > 0) {
+            swChip.style.background = "#fffbeb";
+            swChip.style.color = "#92400e";
+            swChip.style.borderColor = "#fcd34d";
+          }
+        })
+        .catch(() => {
+          swChip.textContent = "SW: Err";
+        });
     });
   }
 
@@ -1482,6 +1608,8 @@
       }
 
       if (allowRecoveryPanel) {
+        const elapsed = Date.now() - Number(fnbState.bootStartedAt || 0);
+        if (document.readyState !== "complete" && elapsed < 5500) return;
         markBootPending(true);
         showBlankScreenRecoveryPanel();
       }
@@ -7644,6 +7772,7 @@
   function initArturFnbModule() {
     if (fnbState.initialized) return;
     fnbState.initialized = true;
+    fnbState.bootStartedAt = Date.now();
 
     // Jika dibuka dari scan QR meja oleh pelanggan (?qr_table=XX)
     const params = new URLSearchParams(window.location.search);
@@ -7694,8 +7823,8 @@
 
     // Penjadwalan jaring pengaman bertahap agar layar putih selalu terdeteksi bahkan tanpa restore sesi
     setTimeout(() => safeRun(() => ensureNoBlankScreenFallback(false)), 1200);
-    setTimeout(() => safeRun(() => ensureNoBlankScreenFallback(true)), 3000);
-    setTimeout(() => safeRun(() => ensureNoBlankScreenFallback(true)), 5500);
+    setTimeout(() => safeRun(() => ensureNoBlankScreenFallback(true)), 3200);
+    setTimeout(() => safeRun(() => ensureNoBlankScreenFallback(true)), 6000);
 
     pullFnbFromCloud().then(() => {
       seedDefaultTablesIfEmpty();
