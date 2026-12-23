@@ -6401,7 +6401,7 @@ async function printThermalReceipt(tx) {
       };
     }
 
-    function renderSettingsModule(container) {
+ function renderSettingsModule(container) {
       const cfg = appState.config;
       const lyt = { ...SEED_DATA.config.printLayout, ...(cfg.printLayout || {}) };
       const lic = appState.license;
@@ -6434,6 +6434,32 @@ async function printThermalReceipt(tx) {
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div><label class="block font-semibold mb-1">Header Ucapan Struk</label><textarea id="cfg-header" rows="2" oninput="liveUpdatePrintPreview()" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800">${cfg.receiptHeader || ''}</textarea></div>
                 <div><label class="block font-semibold mb-1">Footer Ucapan Struk</label><textarea id="cfg-footer" rows="2" oninput="liveUpdatePrintPreview()" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800">${cfg.receiptFooter || ''}</textarea></div>
+              </div>
+
+              <!-- KEAMANAN AUTO-LOGOUT & LINK DOWNLOAD APLIKASI -->
+              <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3">
+                <div class="flex items-center justify-between">
+                  <div class="font-bold text-brand-600">Keamanan Auto-Logout & Download Aplikasi Artur POS</div>
+                  <button type="button" onclick="openDownloadAppModal()" class="px-3 py-1.5 rounded-xl bg-cyanbrand-500/20 hover:bg-cyanbrand-500/30 text-brand-700 dark:text-cyanbrand-400 border border-cyanbrand-500/40 font-extrabold text-[10px] flex items-center gap-1.5 transition">
+                    <i data-lucide="download" class="w-3.5 h-3.5"></i>
+                    <span>Buka Menu Download</span>
+                  </button>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label class="block font-semibold mb-1">Logout Otomatis (Menit)</label>
+                    <input type="number" id="cfg-auto-logout" min="0" max="240" value="${cfg.autoLogoutMinutes ?? 15}" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold" />
+                    <span class="text-[10px] text-slate-400">Isi 0 untuk menonaktifkan.</span>
+                  </div>
+                  <div>
+                    <label class="block font-semibold mb-1">URL Download APK Android</label>
+                    <input type="text" id="cfg-apk-url" value="${cfg.apkDownloadUrl || './artur-pos.apk'}" placeholder="https://.../artur-pos.apk" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-[11px]" />
+                  </div>
+                  <div>
+                    <label class="block font-semibold mb-1">URL Download Windows (.exe)</label>
+                    <input type="text" id="cfg-exe-url" value="${cfg.exeDownloadUrl || './artur-pos-setup.exe'}" placeholder="https://.../artur-pos.exe" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-[11px]" />
+                  </div>
+                </div>
               </div>
 
               <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3">
@@ -6618,6 +6644,15 @@ async function printThermalReceipt(tx) {
       appState.config.printerBaudRate = (document.getElementById("cfg-baud-rate")?.value || "9600").trim();
       appState.config.autoCut = !!document.getElementById("cfg-autocut")?.checked;
       appState.config.drawerKick = !!document.getElementById("cfg-drawer")?.checked;
+
+      // Simpan pengaturan Auto-Logout & Link Download Aplikasi
+      const autoLogoutEl = document.getElementById("cfg-auto-logout");
+      if (autoLogoutEl) appState.config.autoLogoutMinutes = Math.max(0, Number(autoLogoutEl.value) || 0);
+      const apkEl = document.getElementById("cfg-apk-url");
+      if (apkEl) appState.config.apkDownloadUrl = apkEl.value.trim();
+      const exeEl = document.getElementById("cfg-exe-url");
+      if (exeEl) appState.config.exeDownloadUrl = exeEl.value.trim();
+
       appState.config.printLayout = {
         ...appState.config.printLayout,
         baseFontSize: document.getElementById("lyt-font").value,
@@ -6632,9 +6667,10 @@ async function printThermalReceipt(tx) {
         showKitchenSlip: document.getElementById("lyt-kitchen").checked
       };
       document.getElementById("sidebar-store-name").textContent = appState.config.storeName;
+      if (typeof resetAutoLogoutTimer === "function") resetAutoLogoutTimer();
       saveStateLocal(true);
       renderCurrentModule();
-      showToast("Pengaturan outlet, IP/Port printer & format struk disimpan!", "success");
+      showToast("Pengaturan outlet, auto-logout, IP/Port printer & format struk disimpan!", "success");
     }
 
     async function activateLicenseFromSettings() {
@@ -6656,6 +6692,168 @@ async function printThermalReceipt(tx) {
       await syncWithSupabase(true);
       renderCurrentModule();
       showToast(`Lisensi ${code} (${check.license.status}) terverifikasi ACTIVE & tersinkronisasi!`, "success");
+    }
+
+    // =========================================================================
+    // DOWNLOAD APLIKASI ARTUR POS (APK / PWA / DESKTOP) + LOGO RESMI
+    // =========================================================================
+    let deferredInstallPrompt = null;
+
+    window.addEventListener("beforeinstallprompt", (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+    });
+
+    function getArturAppLogoDataUrl() {
+      if (typeof appState !== "undefined" && appState?.config?.customLogoUrl) {
+        return appState.config.customLogoUrl;
+      }
+      return "./logo-artur-pos.png";
+    }
+
+    function openDownloadAppModal() {
+      const cfg = (typeof appState !== "undefined" && appState?.config) || {};
+      const apkUrl = (cfg.apkDownloadUrl || "./artur-pos.apk").trim();
+      const exeUrl = (cfg.exeDownloadUrl || "./artur-pos-setup.exe").trim();
+      const logoSrc = getArturAppLogoDataUrl();
+
+      openModal(`
+        <div class="p-6 space-y-5 text-xs">
+          <div class="flex items-start justify-between gap-3">
+            <div class="flex items-center gap-3.5">
+              <div class="w-16 h-16 rounded-2xl bg-white p-1.5 shadow-lg border border-slate-200 flex items-center justify-center overflow-hidden shrink-0">
+                <img src="${logoSrc}" alt="Logo Artur POS" onerror="this.style.display='none'; this.nextElementSibling.style.display='block';" class="w-full h-full object-contain rounded-xl" />
+                <svg style="display:none" viewBox="0 0 120 120" class="w-full h-full" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <path d="M18 48L44 16L52 22L28 54L18 48Z" fill="#0B132B"/>
+                  <path d="M24 46L43 22L48 26L29 50L24 46Z" fill="#00D2FF"/>
+                  <path d="M54 14H66L92 86H79L60 32L41 86H28L54 14Z" fill="#0B132B"/>
+                  <path d="M60 32L79 86H86L64 22L60 32Z" fill="#00D2FF"/>
+                  <path d="M46 66C56 54 78 52 94 64L87 72C75 63 59 64 52 74L46 66Z" fill="#00D2FF" stroke="#0B132B" stroke-width="2.5"/>
+                </svg>
+              </div>
+              <div>
+                <span class="px-2 py-0.5 rounded bg-cyanbrand-500/20 text-brand-700 dark:text-cyanbrand-400 text-[10px] font-black uppercase">INSTALLER RESMI</span>
+                <h3 class="text-base font-black mt-0.5">Download Aplikasi <span class="text-brand-600 dark:text-cyanbrand-400">Artur POS</span></h3>
+                <p class="text-[11px] text-slate-400">Logo aplikasi APK/PWA otomatis menggunakan ikon resmi Artur POS.</p>
+              </div>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"><i data-lucide="x" class="w-5 h-5"></i></button>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <a href="${apkUrl}" download="ArturPOS.apk" onclick="showToast('Memulai download APK Artur POS...', 'info')" class="p-4 rounded-2xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 hover:border-emerald-400 transition flex flex-col justify-between gap-3">
+              <div class="flex items-center gap-2.5">
+                <div class="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                  <i data-lucide="smartphone" class="w-5 h-5"></i>
+                </div>
+                <div>
+                  <div class="font-extrabold text-sm text-emerald-800 dark:text-emerald-300">Android (APK)</div>
+                  <div class="text-[10px] text-slate-500">HP & Tablet Kasir Android</div>
+                </div>
+              </div>
+              <div class="w-full py-2 rounded-xl bg-emerald-600 text-white font-extrabold text-center">Download ArturPOS.apk</div>
+            </a>
+
+            <a href="${exeUrl}" download="ArturPOS-Setup.exe" onclick="showToast('Memulai download installer Windows...', 'info')" class="p-4 rounded-2xl border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/30 hover:border-sky-400 transition flex flex-col justify-between gap-3">
+              <div class="flex items-center gap-2.5">
+                <div class="w-10 h-10 rounded-xl bg-navy-900 text-cyanbrand-400 flex items-center justify-center shrink-0">
+                  <i data-lucide="monitor" class="w-5 h-5"></i>
+                </div>
+                <div>
+                  <div class="font-extrabold text-sm text-brand-700 dark:text-cyanbrand-400">Windows (.exe)</div>
+                  <div class="text-[10px] text-slate-500">PC / Laptop Kasir Desktop</div>
+                </div>
+              </div>
+              <div class="w-full py-2 rounded-xl bg-navy-900 text-cyanbrand-400 font-extrabold text-center">Download Desktop App</div>
+            </a>
+          </div>
+
+          <button type="button" onclick="triggerPwaInstall()" class="w-full py-3 rounded-xl bg-gradient-to-r from-navy-900 to-brand-600 hover:from-navy-800 hover:to-brand-500 text-white font-extrabold flex items-center justify-center gap-2 shadow">
+            <i data-lucide="plus-square" class="w-4 h-4 text-cyanbrand-400"></i>
+            <span>Install Cepat ke Layar Utama (Web App / PWA)</span>
+          </button>
+
+          <p class="text-[10px] text-slate-400 leading-relaxed text-center">
+            Untuk mengubah tautan file APK/EXE, ubah di kolom <strong>Keamanan Auto-Logout & Download Aplikasi</strong> di menu Pengaturan.
+          </p>
+        </div>
+      `, "max-w-lg");
+    }
+
+    async function triggerPwaInstall() {
+      if (deferredInstallPrompt) {
+        deferredInstallPrompt.prompt();
+        const choice = await deferredInstallPrompt.userChoice;
+        if (choice.outcome === "accepted") {
+          showToast("Aplikasi Artur POS berhasil di-install!", "success");
+        }
+        deferredInstallPrompt = null;
+      } else {
+        showToast("Di browser HP: ketuk menu titik tiga (⋮) lalu pilih 'Tambahkan ke layar utama' / 'Install app'.", "info");
+      }
+    }
+
+    // =========================================================================
+    // AUTO-LOGOUT OTOMATIS SETIAP BEBERAPA MENIT (IDLE TIMEOUT)
+    // =========================================================================
+    let autoLogoutTimerId = null;
+    let lastUserActivityTs = Date.now();
+    let autoLogoutWarned = false;
+
+    function getAutoLogoutMinutes() {
+      const m = Number((typeof appState !== "undefined" && appState?.config?.autoLogoutMinutes) ?? 15);
+      return isNaN(m) || m < 0 ? 0 : m;
+    }
+
+    function resetAutoLogoutTimer() {
+      lastUserActivityTs = Date.now();
+      autoLogoutWarned = false;
+    }
+
+    function updateAutoLogoutBadge(remainingSec) {
+      const el = document.getElementById("auto-logout-countdown");
+      if (!el) return;
+      const mins = getAutoLogoutMinutes();
+      if (mins <= 0) {
+        el.textContent = "Auto: OFF";
+        return;
+      }
+      const m = Math.floor(remainingSec / 60);
+      const s = remainingSec % 60;
+      el.textContent = `Auto: ${m}:${String(s).padStart(2, "0")}`;
+    }
+
+    function startAutoLogoutWatcher() {
+      if (autoLogoutTimerId) clearInterval(autoLogoutTimerId);
+      const events = ["mousemove", "mousedown", "keydown", "touchstart", "scroll", "click"];
+      events.forEach(evt => {
+        window.removeEventListener(evt, resetAutoLogoutTimer);
+        window.addEventListener(evt, resetAutoLogoutTimer, { passive: true });
+      });
+
+      resetAutoLogoutTimer();
+      autoLogoutTimerId = setInterval(() => {
+        if (typeof currentUser === "undefined" || !currentUser) return;
+        const limitMin = getAutoLogoutMinutes();
+        if (limitMin <= 0) {
+          updateAutoLogoutBadge(0);
+          return;
+        }
+        const limitMs = limitMin * 60 * 1000;
+        const elapsedMs = Date.now() - lastUserActivityTs;
+        const remainingSec = Math.max(0, Math.ceil((limitMs - elapsedMs) / 1000));
+        updateAutoLogoutBadge(remainingSec);
+
+        if (remainingSec <= 30 && remainingSec > 0 && !autoLogoutWarned) {
+          autoLogoutWarned = true;
+          showToast(`Sesi tidak aktif! Akan logout otomatis dalam ${remainingSec} detik.`, "warning");
+        }
+
+        if (elapsedMs >= limitMs) {
+          showToast(`Anda telah logout otomatis karena tidak ada aktivitas selama ${limitMin} menit.`, "warning");
+          if (typeof handleLogout === "function") handleLogout();
+        }
+      }, 1000);
     }
 
     // =========================================================================
@@ -6933,10 +7131,9 @@ async function printThermalReceipt(tx) {
         </div>
       `;
 
-let lastSent = "";
+      let lastSent = "";
       let lastSentAt = 0;
       const sendCode = async (code) => {
-        // Sanitasi barcode agar aman dari injeksi karakter berbahaya
         const clean = String(code || "").replace(/[^\w\-./]/g, "").trim();
         if (!clean) return;
         const now = Date.now();
@@ -6980,7 +7177,7 @@ let lastSent = "";
       return true;
     }
 
-// =========================================================================
+    // =========================================================================
     // WINDOW ONLOAD INITIALIZATION
     // =========================================================================
     window.addEventListener("storage", (e) => {
@@ -7001,6 +7198,9 @@ let lastSent = "";
 
       loadState();
 
+      // Jalankan watcher auto-logout idle timeout
+      startAutoLogoutWatcher();
+
       if (checkRemoteScannerStandaloneMode()) {
         safeIcons();
         return;
@@ -7020,12 +7220,10 @@ let lastSent = "";
   </script>
 
   <!-- ========================================================================= -->
-  <!-- WIDGET PANDUAN KASIR & OWNER AI (BERSIH TANPA DUPLIKAT & AMAN DI GITHUB)  -->
+  <!-- WIDGET PANDUAN KASIR & OWNER AI                                           -->
   <!-- ========================================================================= -->
   <div id="inapp-artur-ai-widget" class="fixed bottom-4 right-4 z-[90] flex flex-col items-end print:hidden">
-    <!-- Jendela Chat Panduan Kasir & Owner -->
     <div id="inapp-ai-window" class="hidden mb-3 w-[calc(100vw-2rem)] sm:w-[385px] h-[490px] max-h-[75vh] bg-slate-900 border border-cyan-500/40 rounded-3xl shadow-2xl flex flex-col overflow-hidden">
-      <!-- Header -->
       <div class="px-4 py-3 bg-gradient-to-r from-[#0B132B] to-[#003459] border-b border-cyan-500/30 flex items-center justify-between shrink-0">
         <div class="flex items-center gap-2.5">
           <div class="w-8 h-8 rounded-xl bg-cyan-500/20 border border-cyan-400/50 flex items-center justify-center font-black text-cyan-300 text-xs">
@@ -7043,7 +7241,6 @@ let lastSent = "";
         </div>
       </div>
 
-      <!-- Tombol Pertanyaan Cepat -->
       <div class="px-3 py-2 bg-slate-950 border-b border-slate-800 flex items-center gap-1.5 overflow-x-auto shrink-0 text-[10px]">
         <button type="button" onclick="askInAppAi('Bagaimana cara tutup shift kasir kalau uang laci selisih?')" class="shrink-0 px-2.5 py-1 rounded-full bg-slate-800 hover:bg-cyan-500/20 text-cyan-300 border border-slate-700 font-semibold">
           💰 Selisih Kas Shift
@@ -7056,7 +7253,6 @@ let lastSent = "";
         </button>
       </div>
 
-      <!-- Area Pesan -->
       <div id="inapp-ai-messages" class="flex-1 p-3.5 overflow-y-auto artur-ai-scroll space-y-3 bg-slate-950/90 text-xs">
         <div class="flex items-start gap-2">
           <div class="w-7 h-7 rounded-xl bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-[10px] font-black text-cyan-300 shrink-0">AI</div>
@@ -7066,12 +7262,10 @@ let lastSent = "";
         </div>
       </div>
 
-      <!-- Indikator Mengetik -->
       <div id="inapp-ai-typing" class="hidden px-4 py-2 bg-slate-950 border-t border-slate-800 text-[11px] text-slate-400">
         Sedang mencari panduan langkah demi langkah...
       </div>
 
-      <!-- Input -->
       <form onsubmit="submitInAppAiForm(event)" class="p-2.5 bg-slate-900 border-t border-slate-800 shrink-0">
         <div class="flex items-end gap-2">
           <input type="text" id="inapp-ai-input" maxlength="400" placeholder="Tanya cara pakai menu kasir / akuntansi..." class="flex-1 bg-slate-950 text-slate-100 placeholder-slate-400 text-xs rounded-xl px-3.5 py-2.5 border border-slate-700 focus:outline-none focus:border-cyan-500">
@@ -7082,7 +7276,6 @@ let lastSent = "";
       </form>
     </div>
 
-    <!-- Tombol Floating -->
     <button type="button" onclick="toggleInAppAiWidget()" class="flex items-center gap-2 bg-[#0B132B] hover:bg-[#16213E] text-cyan-300 font-extrabold px-4 py-2.5 rounded-full shadow-2xl border border-cyan-500/50 text-xs transition">
       <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
       <span>Bantuan AI</span>
@@ -7111,7 +7304,6 @@ let lastSent = "";
   <script src="pos-fnb-addons.js"></script>
 
   <script>
-    // Ditaruh SETELAH pos-fnb-addons.js agar tidak tertimpa oleh fungsi lama
     let inAppAiHistory = [];
     let inAppAiBusy = false;
     let inAppAiOpen = false;
@@ -7294,7 +7486,6 @@ let lastSent = "";
       let apiErrorNote = "";
       try {
         if (apiKey.startsWith("ghp_") || apiKey.startsWith("github_pat_")) {
-          // GitHub Models memblokir CORS jika dipanggil langsung dari browser tanpa backend
           apiErrorNote = `\n\nℹ️ *(Token GitHub diblokir CORS oleh browser. Gunakan key gratis dari **openrouter.ai** [sk-or-...] atau klik **Reset ke Offline** di tombol 🔑 Key untuk panduan instan tanpa peringatan)*`;
         } else if (apiKey.startsWith("sk-or-")) {
           const orMessages = [
@@ -7343,7 +7534,6 @@ let lastSent = "";
       inAppAiBusy = false;
     };
 
-    <!-- ... existing code ... -->
     window.resetInAppAiChat = function () {
       inAppAiHistory = [];
       const box = document.getElementById("inapp-ai-messages");
@@ -7354,14 +7544,13 @@ let lastSent = "";
   </script>
 
   <!-- ========================================================================= -->
-  <!-- PATCH SINKRONISASI CLOUD REALTIME & ISOLASI DATA PER LISENSI (COPY-PASTE) -->
+  <!-- PATCH SINKRONISASI CLOUD REALTIME & ISOLASI DATA PER LISENSI              -->
   <!-- ========================================================================= -->
   <script>
     (function () {
       let cloudPollTimer = null;
       let isPullingCloud = false;
 
-      // 1. Reset state lokal secara bersih saat berpindah kode lisensi (agar data Trial tidak bocor)
       window.resetTenantDataForNewLicense = function (newLicenseObj) {
         const preservedConfig = {
           supabaseUrl: appState?.config?.supabaseUrl || DEFAULT_SUPABASE_URL,
@@ -7395,7 +7584,6 @@ let lastSent = "";
         } catch (e) {}
       };
 
-      // 2. Terapkan snapshot dari Supabase Cloud ke perangkat lokal
       window.applyCloudSnapshotToLocal = function (cloudRow, notifyToast = false, forceReplace = false) {
         if (!cloudRow || !cloudRow.state_json) return false;
         if (!forceReplace && cloudRow.device_id === DEVICE_SESSION_ID) return false;
@@ -7457,7 +7645,6 @@ let lastSent = "";
         return true;
       };
 
-      // 3. Tarik data dari Supabase Cloud
       window.pullFromCloud = async function (notify = false, forceReplace = false) {
         if (isPullingCloud) return false;
         if (!supabaseClient) {
@@ -7503,8 +7690,6 @@ let lastSent = "";
         }
       };
 
-     <!-- ... existing code ... -->
-      // 4. Perpindahan lisensi aman (isolasi data + langsung sinkron dengan perangkat lain)
       window.switchAndSyncLicenseTenant = async function (newLicenseObj) {
         const prevCode = String(appState?.license?.code || "").trim().toUpperCase();
         const nextCode = String(newLicenseObj.code || "").trim().toUpperCase();
@@ -7529,7 +7714,7 @@ let lastSent = "";
           window.onArturLicenseChanged(nextCode);
         }
       };
-      // 5. Override tombol aktivasi dari layar kunci & menu pengaturan
+
       window.unlockWithNewLicense = async function () {
         const code = document.getElementById("lock-license-input")?.value.trim().toUpperCase();
         showToast("Memverifikasi status lisensi & menyinkronkan data...", "info");
@@ -7573,7 +7758,6 @@ let lastSent = "";
         showToast(`Lisensi ${code} (${check.license.status}) aktif & data terpisah dari Trial!`, "success");
       };
 
-      // 6. Auto-polling 4 detik sebagai jaminan sinkronisasi 2 arah instan antar perangkat
       if (cloudPollTimer) clearInterval(cloudPollTimer);
       cloudPollTimer = setInterval(() => {
         if (supabaseClient && document.visibilityState === "visible") {
