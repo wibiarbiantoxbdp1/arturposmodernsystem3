@@ -1,6 +1,6 @@
 /* ============================================================================
  * ARTUR POS — F&B, KDS, QR SELF-ORDER, CRM LOYALTY, VOUCHER, OPNAME, ABSENSI
- * File: pos-fnb-addons.js (Version 23.12.2026.3.04)
+ * File: pos-fnb-addons.js (Version 23.12.2026.3.05)
  * Perbaikan & Fitur Lengkap:
  *  1. Fix Race Condition Status Denah Meja (KOSONG <-> TERISI <-> BOOKED <-> MENUNGGU_BILL)
  *  2. Split Bill, Move Table, Join Table & Void/Waste Item (Jurnal 5205)
@@ -15,12 +15,15 @@
  * 11. Unduh Aplikasi (APK / WebAPK PWA), Setup Auto-Logout (Anti-Logout Refresh) & Tombol Refresh
  * 12. Fix Blank Putih saat Refresh Chrome HP (Safe Session Restore, Blank-Screen Fallback,
  *     Scope Manifest Subpath GitHub Pages, Throttled MutationObserver & Safe Init Wrapper)
+ * 13. Hardening Blank Putih v3.05: Isolasi Snapshot per Path GitHub Pages, Crash-Loop Breaker,
+ *     Recursive User Snapshot (Anti-Loss Nested Permissions), Validasi Visual Konten Nyata,
+ *     Rollback Reveal Shell, Error/Resource Capture & Panel Recovery Inline Zero-CSS
  * ============================================================================ */
 
 (function () {
   "use strict";
 
-  const ARTUR_FNB_VERSION = "23.12.2026.3.04";
+  const ARTUR_FNB_VERSION = "23.12.2026.3.05";
   const ARTUR_FNB_BUILD_DATE = "2026-12-23";
   window.ARTUR_FNB_VERSION = ARTUR_FNB_VERSION;
 
@@ -28,6 +31,8 @@
   const AUTOLOGOUT_CFG_KEY = "ARTUR_POS_AUTOLOGOUT_CFG_V1";
   const SESSION_SNAP_KEY = "ARTUR_POS_SESSION_SNAP_V1";
   const EXPLICIT_LOGOUT_KEY = "ARTUR_POS_EXPLICIT_LOGOUT_V1";
+  const BOOT_PENDING_KEY = "ARTUR_POS_BOOT_PENDING_V1";
+  const CURRENT_APP_PATH = String(window.location.pathname || "/");
   const DEFAULT_SUPA_URL = "https://hzhvldpfzivjkkffzayl.supabase.co";
   const DEFAULT_SUPA_KEY =
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imh6aHZsZHBmeml2amtrZmZ6YXlsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzYzNzM0ODIsImV4cCI6MjA5MTk0OTQ4Mn0.3R0s6s91X7V-9k-3N7lW0p_f2j5k_p9q3m6z8x2w4v0";
@@ -64,6 +69,7 @@
     kdsTimerInterval: null,
     pollingInterval: null,
     domWatchTimer: null,
+    domObserver: null,
     audioCtx: null,
     audioUnlocked: false,
     alertedCallTableIds: new Set(),
@@ -90,7 +96,12 @@
     restoredSessionOnThisLoad: false,
     didHideLoginEl: false,
     isRefreshing: false,
-    lastRefreshedAt: null
+    lastRefreshedAt: null,
+    bootErrors: [],
+    bootHealthyMarked: false,
+    recoveryPanelDismissed: false,
+    safeBootBypassed: false,
+    earlyRestoreAttempted: false
   };
 
   // Helper eksekusi aman agar satu error di HP/WebView tidak menghentikan bootstrap seluruh aplikasi
@@ -100,16 +111,133 @@
     } catch (e) {}
   }
 
-  // Pulihkan sessionStorage lebih awal (sebelum DOMContentLoaded) jika sesi masih aktif
-  // dan bukan halaman QR Self-Order tamu, supaya skrip host dapat membaca sesi lebih dulu.
+  function recordBootError(rawMsg) {
+    try {
+      const msg = String(rawMsg || "").trim();
+      if (!msg) return;
+      if (/ResizeObserver loop/i.test(msg)) return;
+      const clipped = msg.length > 260 ? msg.slice(0, 260) + "..." : msg;
+      if (!fnbState.bootErrors.includes(clipped)) {
+        fnbState.bootErrors.push(clipped);
+        if (fnbState.bootErrors.length > 5) fnbState.bootErrors.shift();
+      }
+    } catch (e) {}
+  }
+
+  function attachGlobalErrorCapture() {
+    safeRun(() => {
+      window.addEventListener(
+        "error",
+        (ev) => {
+          try {
+            const target = ev && ev.target;
+            if (target && (target.tagName === "SCRIPT" || target.tagName === "LINK")) {
+              const src = target.src || target.href || "";
+              if (src) recordBootError(`Gagal memuat resource (${target.tagName}): ${src}`);
+              return;
+            }
+            const msg = ev?.message || ev?.error?.message || "";
+            if (msg) {
+              const loc = ev?.filename ? ` [${ev.filename.split("/").pop()}:${ev.lineno || 0}]` : "";
+              recordBootError(`JS Error: ${msg}${loc}`);
+            }
+          } catch (e) {}
+        },
+        true
+      );
+      window.addEventListener("unhandledrejection", (ev) => {
+        try {
+          const reason = ev?.reason;
+          const msg = typeof reason === "string" ? reason : reason?.message || "";
+          if (msg) recordBootError(`Promise Error: ${msg}`);
+        } catch (e) {}
+      });
+    });
+  }
+
+  attachGlobalErrorCapture();
+
+  function isSafeModeRequested() {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      return sp.get("safe") === "1" || sp.get("safe_mode") === "1" || sp.get("reset_session") === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function readBootPendingState() {
+    try {
+      const raw = localStorage.getItem(BOOT_PENDING_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function markBootPending(failed = false) {
+    try {
+      localStorage.setItem(
+        BOOT_PENDING_KEY,
+        JSON.stringify({ at: Date.now(), path: CURRENT_APP_PATH, failed: Boolean(failed) })
+      );
+    } catch (e) {}
+  }
+
+  function clearBootPending() {
+    try {
+      const cur = readBootPendingState();
+      if (!cur || cur.path === CURRENT_APP_PATH) {
+        localStorage.removeItem(BOOT_PENDING_KEY);
+      }
+      fnbState.bootHealthyMarked = true;
+    } catch (e) {}
+  }
+
+  // Pulihkan sessionStorage lebih awal (sebelum DOMContentLoaded) jika sesi masih aktif,
+  // berasal dari path aplikasi yang sama, tidak dalam mode safe/reset, dan tidak mengalami blank pada muatan sebelumnya.
   function earlyRestoreSessionStorageOnly() {
     try {
       if (new URLSearchParams(window.location.search).get("qr_table")) return;
+
+      if (isSafeModeRequested()) {
+        fnbState.safeBootBypassed = true;
+        try {
+          localStorage.removeItem(SESSION_SNAP_KEY);
+          localStorage.removeItem(BOOT_PENDING_KEY);
+          localStorage.setItem(EXPLICIT_LOGOUT_KEY, "1");
+          sessionStorage.clear();
+        } catch (e) {}
+        return;
+      }
+
+      const pending = readBootPendingState();
+      if (
+        pending &&
+        pending.failed &&
+        pending.path === CURRENT_APP_PATH &&
+        Date.now() - Number(pending.at || 0) < 300000
+      ) {
+        // Pemutus crash-loop: refresh sebelumnya berakhir blank putih -> lewati restore sesi otomatis
+        fnbState.safeBootBypassed = true;
+        try {
+          localStorage.removeItem(SESSION_SNAP_KEY);
+          localStorage.removeItem(BOOT_PENDING_KEY);
+        } catch (e) {}
+        return;
+      }
+
       if (localStorage.getItem(EXPLICIT_LOGOUT_KEY) === "1") return;
       const rawSnap = localStorage.getItem(SESSION_SNAP_KEY);
       if (!rawSnap) return;
       const snap = JSON.parse(rawSnap);
-      if (!snap || !snap.sessionEntries || typeof snap.sessionEntries !== "object") return;
+      if (!snap || typeof snap !== "object") return;
+
+      // Cegah kontaminasi sesi antar repo di domain yang sama (mis. arturpos.github.io/v4.1 vs /v4.2)
+      if (snap.appPath && snap.appPath !== CURRENT_APP_PATH) return;
+      if (!snap.sessionEntries || typeof snap.sessionEntries !== "object") return;
 
       // Periksa apakah batas waktu idle auto-logout sudah terlewati sebelum restore
       let cfg = null;
@@ -125,7 +253,10 @@
         return;
       }
 
-      Object.keys(snap.sessionEntries).forEach((k) => {
+      const keys = Object.keys(snap.sessionEntries);
+      if (!keys.length) return;
+      fnbState.earlyRestoreAttempted = true;
+      keys.forEach((k) => {
         if (sessionStorage.getItem(k) === null) {
           sessionStorage.setItem(k, snap.sessionEntries[k]);
         }
@@ -769,11 +900,12 @@
             { src: iconUri, sizes: "512x512", type: "image/svg+xml", purpose: "any maskable" }
           ]
         };
-        const blob = new Blob([JSON.stringify(manifestObj)], { type: "application/manifest+json" });
+        // Gunakan data URI agar tidak meninggalkan blob URL yang menggantung saat refresh di Chrome HP
         const link = document.createElement("link");
         link.rel = "manifest";
         link.id = "artur-dynamic-manifest";
-        link.href = URL.createObjectURL(blob);
+        link.href =
+          "data:application/manifest+json;charset=utf-8," + encodeURIComponent(JSON.stringify(manifestObj));
         head.appendChild(link);
       }
     } catch (e) {}
@@ -831,28 +963,70 @@
     return clean;
   }
 
-  function sanitizeUserForSnapshot(user) {
-    if (!user || typeof user !== "object") return null;
+  // Clone rekursif aman agar objek nested (mis. permissions/outlet) tidak hilang saat restore sesi
+  function sanitizeUserForSnapshot(user, depth = 0) {
+    if (!user || typeof user !== "object" || depth > 4) return null;
+    if (Array.isArray(user)) {
+      return user.slice(0, 50).map((item) => {
+        if (item === null || ["string", "number", "boolean"].includes(typeof item)) return item;
+        if (typeof item === "object") return sanitizeUserForSnapshot(item, depth + 1);
+        return null;
+      });
+    }
     const copy = {};
-    const skipKeys = new Set(["password", "pin", "passcode", "passwordHash", "secret"]);
+    const skipKeys = new Set(["password", "pin", "passcode", "passwordhash", "secret"]);
     Object.keys(user).forEach((k) => {
-      if (skipKeys.has(k)) return;
+      if (skipKeys.has(String(k).toLowerCase())) return;
       const val = user[k];
-      if (val === null || ["string", "number", "boolean"].includes(typeof val) || Array.isArray(val)) {
+      if (val === null || ["string", "number", "boolean"].includes(typeof val)) {
         copy[k] = val;
+      } else if (Array.isArray(val)) {
+        copy[k] = sanitizeUserForSnapshot(val, depth + 1);
+      } else if (typeof val === "object") {
+        const nested = sanitizeUserForSnapshot(val, depth + 1);
+        if (nested !== null) copy[k] = nested;
       }
     });
     return Object.keys(copy).length > 0 ? copy : null;
   }
 
   function findLoginOverlayElement() {
-    return (
-      document.getElementById("login-screen") ||
-      document.getElementById("login-overlay") ||
-      document.getElementById("auth-screen") ||
-      document.getElementById("auth-overlay") ||
-      document.getElementById("pin-login-screen")
-    );
+    const knownIds = [
+      "login-screen",
+      "login-overlay",
+      "auth-screen",
+      "auth-overlay",
+      "pin-login-screen",
+      "login-modal",
+      "loginModal",
+      "auth-modal",
+      "login"
+    ];
+    for (let i = 0; i < knownIds.length; i++) {
+      const el = document.getElementById(knownIds[i]);
+      if (el) return el;
+    }
+
+    const attrMatch = document.querySelector("[data-login-screen], [data-auth-screen]");
+    if (attrMatch) return attrMatch;
+
+    // Fallback heuristik hanya jika area modul belum tampil: cari overlay fixed berisi input password
+    try {
+      const moduleBox = document.getElementById("module-container");
+      if (!moduleBox || !isContentActuallyVisible(moduleBox)) {
+        const topChildren = document.body ? Array.from(document.body.children) : [];
+        for (let i = 0; i < topChildren.length; i++) {
+          const el = topChildren[i];
+          if (el.id === "artur-blank-recovery-panel") continue;
+          const st = window.getComputedStyle(el);
+          if ((st.position === "fixed" || st.position === "absolute") && el.querySelector('input[type="password"]')) {
+            return el;
+          }
+        }
+      }
+    } catch (e) {}
+
+    return null;
   }
 
   function isElementVisible(el) {
@@ -887,6 +1061,52 @@
     }
   }
 
+  // Memastikan elemen benar-benar terlihat dan berisi teks atau komponen visual yang memiliki ukuran nyata
+  function isContentActuallyVisible(el) {
+    if (!el || !isElementTreeVisible(el)) return false;
+    try {
+      const rect = el.getBoundingClientRect();
+      if (!rect || rect.width < 10 || rect.height < 16) return false;
+      const text = (el.innerText || el.textContent || "").trim();
+      if (text.length > 0) return true;
+      const visual = el.querySelector("button, input, select, textarea, table, img, canvas, svg, video, iframe");
+      if (visual) {
+        const vr = visual.getBoundingClientRect();
+        return vr.width > 10 && vr.height > 10;
+      }
+      return false;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function hasAnyVisiblePageUi() {
+    try {
+      if (!document.body) return false;
+      const loginEl = findLoginOverlayElement();
+      if (loginEl && isContentActuallyVisible(loginEl)) return true;
+
+      const moduleBox = document.getElementById("module-container");
+      if (moduleBox && isContentActuallyVisible(moduleBox)) return true;
+
+      const mainEl = document.querySelector("main");
+      if (mainEl && isContentActuallyVisible(mainEl)) return true;
+
+      const ignoredIds = new Set([
+        "artur-blank-recovery-panel",
+        "fnb-floating-alert-banner",
+        "fnb-low-stock-banner"
+      ]);
+      return Array.from(document.body.children).some((child) => {
+        if (!child || ignoredIds.has(child.id || "")) return false;
+        if (child.tagName === "SCRIPT" || child.tagName === "STYLE" || child.tagName === "NOSCRIPT") return false;
+        return isContentActuallyVisible(child);
+      });
+    } catch (e) {
+      return true;
+    }
+  }
+
   // Menghindari menghapus class `hidden` pada elemen responsif (seperti drawer sidebar HP `hidden md:flex`)
   function hasResponsiveDisplayClass(el) {
     if (!el || !el.classList) return false;
@@ -895,8 +1115,8 @@
     );
   }
 
-  // Membuka kontainer induk utama secara aman jika tersembunyi tanpa menyentuh overlay login
-  function revealAppShellIfSafe(appShell, loginEl) {
+  // Membuka kontainer induk utama secara aman dengan catatan rollback jika render gagal
+  function revealAppShellIfSafe(appShell, loginEl, rollbackList) {
     if (!appShell) return;
     let cur = appShell;
     while (cur && cur !== document.body && cur !== document.documentElement) {
@@ -904,16 +1124,48 @@
       if (!hasResponsiveDisplayClass(cur)) {
         try {
           const style = window.getComputedStyle(cur);
-          if (style.display === "none") cur.style.display = "";
-          if (cur.classList && cur.classList.contains("hidden")) {
-            cur.classList.remove("hidden");
+          const hadHidden = Boolean(cur.classList && cur.classList.contains("hidden"));
+          const prevDisplay = cur.style.display;
+          const prevVisibility = cur.style.visibility;
+          const prevOpacity = cur.style.opacity;
+          let modified = false;
+
+          if (style.display === "none") {
+            cur.style.display = "";
+            modified = true;
           }
-          if (style.visibility === "hidden") cur.style.visibility = "";
-          if (Number(style.opacity || 1) === 0) cur.style.opacity = "";
+          if (hadHidden) {
+            cur.classList.remove("hidden");
+            modified = true;
+          }
+          if (style.visibility === "hidden") {
+            cur.style.visibility = "";
+            modified = true;
+          }
+          if (Number(style.opacity || 1) === 0) {
+            cur.style.opacity = "";
+            modified = true;
+          }
+
+          if (modified && Array.isArray(rollbackList)) {
+            rollbackList.push({ el: cur, hadHidden, prevDisplay, prevVisibility, prevOpacity });
+          }
         } catch (e) {}
       }
       cur = cur.parentElement;
     }
+  }
+
+  function rollbackRevealedShell(rollbackList) {
+    if (!Array.isArray(rollbackList)) return;
+    rollbackList.forEach((entry) => {
+      try {
+        if (entry.hadHidden) entry.el.classList.add("hidden");
+        entry.el.style.display = entry.prevDisplay;
+        entry.el.style.visibility = entry.prevVisibility;
+        entry.el.style.opacity = entry.prevOpacity;
+      } catch (e) {}
+    });
   }
 
   function detectActiveLoggedInUser() {
@@ -933,23 +1185,27 @@
   function isUserCurrentlyLoggedIn() {
     // Jika layar login masih benar-benar tampil di layar, pengguna belum berada di dashboard utama
     const loginEl = findLoginOverlayElement();
-    if (loginEl && isElementTreeVisible(loginEl)) return false;
+    if (loginEl && isContentActuallyVisible(loginEl)) return false;
 
     if (detectActiveLoggedInUser()) return true;
 
     const moduleBox = document.getElementById("module-container");
-    if (moduleBox && isElementTreeVisible(moduleBox) && moduleBox.innerHTML.trim() !== "") {
+    if (moduleBox && isContentActuallyVisible(moduleBox)) {
       return true;
     }
 
     const nav = document.getElementById("sidebar-nav");
-    return Boolean(nav && isElementTreeVisible(nav));
+    return Boolean(nav && isContentActuallyVisible(nav));
   }
 
   function readSessionSnapshot() {
     try {
       const raw = localStorage.getItem(SESSION_SNAP_KEY);
-      return raw ? JSON.parse(raw) : null;
+      if (!raw) return null;
+      const snap = JSON.parse(raw);
+      if (!snap || typeof snap !== "object") return null;
+      if (snap.appPath && snap.appPath !== CURRENT_APP_PATH) return null;
+      return snap;
     } catch (e) {
       return null;
     }
@@ -989,6 +1245,7 @@
 
     const nowMs = Date.now();
     const snap = {
+      appPath: CURRENT_APP_PATH,
       user: sanitizeUserForSnapshot(userObj) || existing.user || null,
       sessionEntries: Object.keys(sessionEntries).length > 0 ? sessionEntries : existing.sessionEntries || {},
       savedAt: nowMs,
@@ -1027,7 +1284,9 @@
   }
 
   function applyRestoredUserToHost(snap) {
-    if (!snap) return;
+    if (!snap || fnbState.safeBootBypassed) return;
+    if (snap.appPath && snap.appPath !== CURRENT_APP_PATH) return;
+
     try {
       if (snap.sessionEntries && typeof snap.sessionEntries === "object") {
         Object.keys(snap.sessionEntries).forEach((k) => {
@@ -1044,6 +1303,7 @@
     let assignedGlobalUser = false;
     let assignedStateUser = false;
     const st = getCoreAppState();
+    const rollbackList = [];
 
     try {
       if (assignedWindowUser) window.currentUser = snap.user;
@@ -1063,27 +1323,36 @@
     const moduleBox = document.getElementById("module-container");
     const contentEl = moduleBox || document.querySelector("main");
 
-    // Buka kontainer induk utama jika tersembunyi tanpa mengganggu class responsif HP
-    if (contentEl && !isElementTreeVisible(contentEl)) {
-      revealAppShellIfSafe(contentEl, loginEl);
+    // Jika shell utama sama sekali belum ada di DOM, tunggu siklus berikutnya tanpa mengubah loginEl
+    if (!contentEl) {
+      if (assignedWindowUser) safeRun(() => (window.currentUser = null));
+      if (assignedGlobalUser) safeRun(() => { if (typeof currentUser !== "undefined") currentUser = null; });
+      if (assignedStateUser && st) delete st.currentUser;
+      return;
     }
 
-    // Jika kontainer modul masih kosong, coba jalankan fungsi render dari host
-    if (moduleBox && moduleBox.innerHTML.trim() === "") {
+    // Buka kontainer induk utama jika tersembunyi tanpa mengganggu class responsif HP
+    if (!isElementTreeVisible(contentEl)) {
+      revealAppShellIfSafe(contentEl, loginEl, rollbackList);
+    }
+
+    // Jika kontainer modul belum terisi secara visual, coba jalankan fungsi render dari host
+    if (moduleBox && !isContentActuallyVisible(moduleBox)) {
       try {
         if (typeof renderCurrentModule === "function") {
           renderCurrentModule();
         } else if (typeof window.renderCurrentModule === "function") {
           window.renderCurrentModule();
         }
-      } catch (e) {}
+      } catch (e) {
+        recordBootError(`Restore Render Error: ${e?.message || e}`);
+      }
     }
 
-    // Pastikan konten utama benar-benar tampil & terisi sebelum menyembunyikan layar login
+    // Pastikan konten utama benar-benar tampil & memiliki ukuran/isi nyata sebelum menyembunyikan login
     const shellReady = Boolean(
       contentEl &&
-        isElementTreeVisible(contentEl) &&
-        contentEl.innerHTML.trim() !== "" &&
+        isContentActuallyVisible(contentEl) &&
         (!loginEl || !loginEl.contains(contentEl))
     );
 
@@ -1093,8 +1362,11 @@
         loginEl.style.display = "none";
         fnbState.didHideLoginEl = true;
       }
-    } else if (loginEl && isElementTreeVisible(loginEl)) {
-      // Jangan tinggalkan data user sementara bila host belum merender shell utama
+      clearBootPending();
+      removeBlankScreenRecoveryPanel();
+    } else {
+      // Kembalikan kondisi semula jika host belum mampu merender shell utama dengan benar
+      rollbackRevealedShell(rollbackList);
       try {
         if (assignedWindowUser) window.currentUser = null;
       } catch (e) {}
@@ -1107,30 +1379,123 @@
     }
   }
 
-  // Jaring pengaman anti-blank putih: tampilkan kembali layar login bila area modul ternyata kosong
-  function ensureNoBlankScreenFallback() {
+  function removeBlankScreenRecoveryPanel() {
+    safeRun(() => {
+      document.getElementById("artur-blank-recovery-panel")?.remove();
+    });
+  }
+
+  // Panel pemulihan & diagnostik zero-CSS (tidak tergantung Tailwind / CDN) saat layar Chrome HP putih
+  function showBlankScreenRecoveryPanel() {
+    if (fnbState.recoveryPanelDismissed) return;
+    if (document.getElementById("artur-blank-recovery-panel")) return;
+    if (!document.body) return;
+
+    let hasBusinessData = false;
+    try {
+      hasBusinessData = Boolean(localStorage.getItem("ARTUR_POS_ENTERPRISE_V3"));
+    } catch (e) {}
+
+    const errHtml =
+      fnbState.bootErrors.length > 0
+        ? `<div style="margin-top:12px;padding:10px;border-radius:10px;background:#fff1f2;border:1px solid #fecdd3;color:#9f1239;font-family:monospace;font-size:11px;line-height:1.45;text-align:left;word-break:break-word;max-height:150px;overflow:auto;">
+            <div style="font-weight:700;margin-bottom:4px;">Detail Error Terdeteksi:</div>
+            ${fnbState.bootErrors.map((e) => `<div>• ${escapeHtml(e)}</div>`).join("")}
+          </div>`
+        : `<div style="margin-top:12px;padding:10px;border-radius:10px;background:#f1f5f9;border:1px solid #cbd5e1;color:#334155;font-size:12px;line-height:1.45;text-align:left;">
+            Tidak ada error runtime yang tertangkap dari <code>pos-fnb-addons.js</code>. Kemungkinan penyebab: cache Service Worker lama, script/CDN di <code>index.html</code> gagal dimuat di koneksi HP, atau struktur ID kontainer utama belum tampil.
+          </div>`;
+
+    const panel = document.createElement("div");
+    panel.id = "artur-blank-recovery-panel";
+    panel.setAttribute(
+      "style",
+      "position:fixed;inset:0;z-index:2147483647;background:#0f172a;color:#0f172a;display:flex;align-items:center;justify-content:center;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-sizing:border-box;"
+    );
+
+    panel.innerHTML = `
+      <div style="width:100%;max-width:420px;background:#ffffff;border-radius:18px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,0.45);box-sizing:border-box;text-align:center;">
+        <div style="width:48px;height:48px;border-radius:14px;background:#fef3c7;color:#b45309;display:flex;align-items:center;justify-content:center;font-size:24px;margin:0 auto 10px;">⚠️</div>
+        <h2 style="margin:0;font-size:17px;font-weight:800;color:#0f172a;">Tampilan Belum Termuat</h2>
+        <p style="margin:6px 0 0;font-size:12px;color:#475569;line-height:1.5;">
+          Halaman ARTUR POS terdeteksi kosong saat dibuka/di-refresh.<br/>
+          <span style="font-family:monospace;font-size:11px;color:#64748b;">v${escapeHtml(ARTUR_FNB_VERSION)} • ${escapeHtml(CURRENT_APP_PATH)}</span>
+        </p>
+        ${errHtml}
+        <div style="margin-top:10px;font-size:11px;color:${hasBusinessData ? "#047857" : "#64748b"};font-weight:600;">
+          ${hasBusinessData ? "✅ Data transaksi & produk lokal Anda tetap aman (tidak ikut terhapus)." : "ℹ️ Tidak ada cache lokal produk yang tersimpan di perangkat ini."}
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:16px;">
+          <button type="button" id="artur-btn-recover-clean" style="width:100%;padding:12px 14px;border:none;border-radius:12px;background:#0891b2;color:#ffffff;font-weight:800;font-size:13px;cursor:pointer;">
+            🔄 Reload Bersih (Reset Sesi &amp; Cache)
+          </button>
+          <div style="display:flex;gap:8px;">
+            <button type="button" id="artur-btn-recover-simple" style="flex:1;padding:10px 12px;border:1px solid #cbd5e1;border-radius:12px;background:#f8fafc;color:#0f172a;font-weight:700;font-size:12px;cursor:pointer;">
+              ↻ Refresh Biasa
+            </button>
+            <button type="button" id="artur-btn-recover-close" style="flex:1;padding:10px 12px;border:1px solid #cbd5e1;border-radius:12px;background:#f8fafc;color:#475569;font-weight:700;font-size:12px;cursor:pointer;">
+              ✕ Tutup Panel
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(panel);
+    panel.querySelector("#artur-btn-recover-clean")?.addEventListener("click", () => {
+      window.fnbActions.recoverFromBlankScreen(true);
+    });
+    panel.querySelector("#artur-btn-recover-simple")?.addEventListener("click", () => {
+      window.location.reload();
+    });
+    panel.querySelector("#artur-btn-recover-close")?.addEventListener("click", () => {
+      fnbState.recoveryPanelDismissed = true;
+      removeBlankScreenRecoveryPanel();
+    });
+  }
+
+  // Jaring pengaman anti-blank putih: pulihkan layar login & tampilkan panel diagnostik bila halaman masih kosong
+  function ensureNoBlankScreenFallback(allowRecoveryPanel = false) {
     try {
       if (new URLSearchParams(window.location.search).get("qr_table")) return;
-      if (!fnbState.didHideLoginEl && !fnbState.restoredSessionOnThisLoad) return;
+      if (document.hidden) return;
+
+      if (hasAnyVisiblePageUi()) {
+        clearBootPending();
+        removeBlankScreenRecoveryPanel();
+        return;
+      }
 
       const loginEl = findLoginOverlayElement();
-      if (!loginEl) return;
-
-      const moduleBox = document.getElementById("module-container");
-      const contentEl = moduleBox || document.querySelector("main");
-      const hasVisibleContent = Boolean(
-        contentEl && isElementTreeVisible(contentEl) && contentEl.innerHTML.trim() !== ""
-      );
-
-      if (!hasVisibleContent && !isElementTreeVisible(loginEl)) {
+      if (loginEl && !isContentActuallyVisible(loginEl)) {
         loginEl.classList.remove("hidden");
         loginEl.style.display = "";
+        loginEl.style.visibility = "";
+        loginEl.style.opacity = "";
         fnbState.didHideLoginEl = false;
+      }
+
+      if (hasAnyVisiblePageUi()) {
+        clearBootPending();
+        removeBlankScreenRecoveryPanel();
+        return;
+      }
+
+      if (allowRecoveryPanel) {
+        markBootPending(true);
+        showBlankScreenRecoveryPanel();
       }
     } catch (e) {}
   }
 
   function restoreSessionOnRefreshIfValid() {
+    if (fnbState.safeBootBypassed) {
+      if (isSafeModeRequested() && typeof showToast === "function") {
+        setTimeout(() => showToast("Mode aman aktif: sesi login di-reset agar tidak blank.", "info"), 700);
+      }
+      return;
+    }
+
     try {
       if (localStorage.getItem(EXPLICIT_LOGOUT_KEY) === "1") return;
     } catch (e) {}
@@ -1159,24 +1524,34 @@
       return;
     }
 
+    // Tandai proses boot sedang berjalan (hanya akan ditandai failed bila halaman tetap kosong)
+    markBootPending(false);
+
     // Masih dalam masa aktif -> pertahankan sesi & perbarui timestamp aktivitas saat refresh
     fnbState.restoredSessionOnThisLoad = true;
+    snap.appPath = CURRENT_APP_PATH;
     snap.lastActivityAt = Date.now();
     try {
       localStorage.setItem(SESSION_SNAP_KEY, JSON.stringify(snap));
     } catch (e) {}
 
-    applyRestoredUserToHost(snap);
-    // Ulangi pengecekan singkat setelah inisialisasi async script host selesai
+    // Tunggu sebentar jika host belum selesai memuat DOM/script agar tidak memicu render prematur
+    const tryRestore = () => {
+      if (fnbState.isLoggingOutExplicitly || !fnbState.restoredSessionOnThisLoad) return;
+      applyRestoredUserToHost(readSessionSnapshot());
+    };
+
+    if (document.readyState === "complete") {
+      tryRestore();
+    } else {
+      window.addEventListener("load", () => setTimeout(tryRestore, 150), { once: true });
+      setTimeout(tryRestore, 450);
+    }
+
     setTimeout(() => {
-      if (!fnbState.isLoggingOutExplicitly && fnbState.restoredSessionOnThisLoad) {
-        applyRestoredUserToHost(readSessionSnapshot());
-      }
-      ensureNoBlankScreenFallback();
-    }, 950);
-    setTimeout(() => {
-      ensureNoBlankScreenFallback();
-    }, 1800);
+      tryRestore();
+      ensureNoBlankScreenFallback(false);
+    }, 1200);
   }
 
   function clearPersistedSessionForLogout() {
@@ -1191,6 +1566,7 @@
     fnbState.autoLogoutWarnActive = false;
     try {
       localStorage.removeItem(SESSION_SNAP_KEY);
+      localStorage.removeItem(BOOT_PENDING_KEY);
       localStorage.setItem(EXPLICIT_LOGOUT_KEY, "1");
     } catch (e) {}
   }
@@ -3981,6 +4357,42 @@
   // 12. PUBLIC ACTIONS (DIPANGGIL OLEH TOMBOL UI & MODAL)
   // ==========================================================================
   window.fnbActions = {
+    recoverFromBlankScreen: async function (resetSession = true) {
+      try {
+        localStorage.removeItem(BOOT_PENDING_KEY);
+        if (resetSession) {
+          localStorage.removeItem(SESSION_SNAP_KEY);
+          localStorage.setItem(EXPLICIT_LOGOUT_KEY, "1");
+          sessionStorage.clear();
+        }
+      } catch (e) {}
+
+      try {
+        if ("serviceWorker" in navigator && typeof navigator.serviceWorker.getRegistrations === "function") {
+          const regs = await navigator.serviceWorker.getRegistrations();
+          await Promise.all(regs.map((r) => r.unregister().catch(() => {})));
+        }
+      } catch (e) {}
+
+      try {
+        if ("caches" in window && typeof window.caches.keys === "function") {
+          const keys = await window.caches.keys();
+          await Promise.all(keys.map((k) => window.caches.delete(k).catch(() => {})));
+        }
+      } catch (e) {}
+
+      try {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete("safe");
+        nextUrl.searchParams.delete("safe_mode");
+        nextUrl.searchParams.delete("reset_session");
+        nextUrl.searchParams.set("_r", String(Date.now()));
+        window.location.replace(nextUrl.toString());
+      } catch (e) {
+        window.location.reload();
+      }
+    },
+
     refreshAppAndData: async function () {
       if (fnbState.isRefreshing) return;
       fnbState.isRefreshing = true;
@@ -4005,7 +4417,7 @@
         updateSidebarBadges();
         injectHeaderUtilityControls();
         injectHybridModeHeaderControl();
-        ensureNoBlankScreenFallback();
+        ensureNoBlankScreenFallback(false);
         rerenderPosScreen();
 
         fnbState.lastRefreshedAt = Date.now();
@@ -7176,6 +7588,12 @@
 
   function startPersistentDomWatcher() {
     if (!document.body || typeof MutationObserver === "undefined") return;
+    if (fnbState.domObserver) {
+      try {
+        fnbState.domObserver.disconnect();
+      } catch (e) {}
+    }
+
     const observer = new MutationObserver(() => {
       if (fnbState.domWatchTimer) return;
       fnbState.domWatchTimer = setTimeout(() => {
@@ -7198,10 +7616,11 @@
             injectMenuSetupButtonsToProducts();
           }
         } catch (e) {}
-      }, 100);
+      }, 250);
     });
 
     observer.observe(document.body, { childList: true, subtree: true });
+    fnbState.domObserver = observer;
   }
 
   function startFnbBackgroundPolling() {
@@ -7210,7 +7629,7 @@
       safeRun(() => {
         fnbState.pollTickCount += 1;
         hookCorePosFunctions();
-        ensureNoBlankScreenFallback();
+        ensureNoBlankScreenFallback(false);
         captureActiveUserSessionSafely(false);
         checkFnbTenantChangeAndResync();
         pullFnbFromCloud();
@@ -7230,6 +7649,10 @@
     const params = new URLSearchParams(window.location.search);
     const qrTable = params.get("qr_table");
     if (qrTable) {
+      if (fnbState.domObserver) {
+        safeRun(() => fnbState.domObserver.disconnect());
+        fnbState.domObserver = null;
+      }
       launchCustomerQrOrderScreen(qrTable);
       return;
     }
@@ -7256,12 +7679,23 @@
     // Tangani resume dari bfcache Chrome HP / Safari iOS (mis. setelah buka link WhatsApp)
     window.addEventListener("pageshow", () => {
       safeRun(() => {
-        ensureNoBlankScreenFallback();
+        ensureNoBlankScreenFallback(false);
         injectHeaderUtilityControls();
         injectHybridModeHeaderControl();
         updateSidebarBadges();
       });
     });
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        safeRun(() => ensureNoBlankScreenFallback(false));
+      }
+    });
+
+    // Penjadwalan jaring pengaman bertahap agar layar putih selalu terdeteksi bahkan tanpa restore sesi
+    setTimeout(() => safeRun(() => ensureNoBlankScreenFallback(false)), 1200);
+    setTimeout(() => safeRun(() => ensureNoBlankScreenFallback(true)), 3000);
+    setTimeout(() => safeRun(() => ensureNoBlankScreenFallback(true)), 5500);
 
     pullFnbFromCloud().then(() => {
       seedDefaultTablesIfEmpty();
